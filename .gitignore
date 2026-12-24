@@ -1,0 +1,15 @@
+# 数据、日志、回测报告与密钥（DESIGN_SPEC §2.2）
+data/
+logs/
+reports/
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/

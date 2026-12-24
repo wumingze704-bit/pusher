@@ -1,0 +1,9 @@
+# 运行环境：Python 3.12（见 DESIGN_SPEC §2.2，建议用 uv 创建虚拟环境）
+# 只列直接依赖并锁定版本；禁止在本文件之外新增依赖（TASKS 全局约定 1）
+pandas==3.0.6
+numpy==2.4.6
+pyarrow==26.0.0
+baostock==0.9.4
+akshare==1.20.94
+requests==2.34.2
+pytest==9.1.1
