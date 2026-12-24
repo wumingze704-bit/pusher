@@ -701,3 +701,223 @@ def _write_atomic(table: pa.Table, path: Path, *, backup: bool = False) -> Path:
         tmp.unlink(missing_ok=True)
         raise
     return path
+
+
+def _as_daily(table: pa.Table) -> pa.Table:
+    """校验列名并转换为 SCHEMA（列名不一致或无法转换时抛 ValueError）。"""
+    if not isinstance(table, pa.Table):
+        raise TypeError(f"需要 pyarrow.Table，收到 {type(table).__name__}")
+    if table.schema.names != SCHEMA.names:
+        raise ValueError(f"列不匹配：期望 {SCHEMA.names}，收到 {table.schema.names}")
+    if table.schema.equals(SCHEMA):
+        return table
+    return table.cast(SCHEMA)
+
+
+def _daily_kwargs(delta: bool) -> dict:
+    """daily.parquet 的写入参数；``delta=True`` 时价格列用 DELTA_BINARY_PACKED。"""
+    params = dict(_WRITE_PARAMS)
+    if delta:
+        params["column_encoding"] = dict(_COLUMN_ENCODING_DELTA)
+        params["use_dictionary"] = [name for name in SCHEMA.names if name not in PRICE_COLUMNS]
+    return params
+
+
+def write_daily(table: pa.Table, *, delta: bool | None = None) -> Path:
+    """原子写入 daily.parquet（§3.2）：先写 tmp，旧文件改名 .bak，再 os.replace。
+
+    ``delta=None``（默认）表示自动判断：tmp 超过 ``config.STRATEGY.MAX_FILE_MB``
+    时改用 DELTA 编码重写 tmp；``delta=True/False`` 可强制开关（供基准对比测试）。
+    """
+    table = _as_daily(table)
+    path = config.PATHS.daily_file
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    limit_bytes = config.STRATEGY.MAX_FILE_MB * 1024 * 1024
+    try:
+        pq.write_table(table, tmp, **_daily_kwargs(bool(delta)))
+        if delta is None and tmp.stat().st_size > limit_bytes:
+            logger.info("daily.parquet 超过 %.0fMB，价格列改用 DELTA 编码重写", config.STRATEGY.MAX_FILE_MB)
+            pq.write_table(table, tmp, **_daily_kwargs(True))
+        if path.exists():
+            os.replace(path, path.with_name(path.name + ".bak"))
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def read_daily(
+    columns: list[str] | None = None,
+    date_from: int | None = None,
+    date_to: int | None = None,
+) -> pa.Table:
+    """读取 daily.parquet：pyarrow 列裁剪 + 日期过滤；文件不存在时抛 DataSourceError。"""
+    path = config.PATHS.daily_file
+    if not path.exists():
+        raise DataSourceError(f"数据文件不存在：{path.name}（请先执行冷启动）")
+    cols = list(columns) if columns is not None else None
+    if cols is not None:
+        unknown = [c for c in cols if c not in SCHEMA.names]
+        if unknown:
+            raise ValueError(f"未知列：{unknown}")
+    filters: list[tuple[str, str, int]] = []
+    if date_from is not None:
+        filters.append(("date", ">=", int(date_from)))
+    if date_to is not None:
+        filters.append(("date", "<=", int(date_to)))
+    table = pq.read_table(path, columns=cols, filters=filters or None)
+    return table
+
+
+def upsert(base: pa.Table, new: pa.Table) -> pa.Table:
+    """按 (code, date) 去重合并，新数据优先，结果按 (code, date) 升序（§3.2）。
+
+    只用 pyarrow + numpy：稳定排序后保留每个主键的最后一行（``new`` 的行排在 ``base`` 之后）。
+    """
+    base = _as_daily(base)
+    new = _as_daily(new)
+    if new.num_rows == 0:
+        return base
+    merged = new if base.num_rows == 0 else pa.concat_tables([base, new])
+    n = merged.num_rows
+    codes = merged.column("code").to_numpy(zero_copy_only=False)
+    dates = merged.column("date").to_numpy(zero_copy_only=False)
+    order = np.lexsort((np.arange(n), dates, codes))  # 主键升序；同一主键内保持 base 在前、new 在后
+    sorted_codes = codes[order]
+    sorted_dates = dates[order]
+    keep = np.empty(n, dtype=bool)
+    keep[-1] = True
+    if n > 1:
+        keep[:-1] = (sorted_codes[:-1] != sorted_codes[1:]) | (sorted_dates[:-1] != sorted_dates[1:])
+    return merged.take(pa.array(order[keep], type=pa.int64()))
+
+
+def prune(table: pa.Table, min_date: int) -> pa.Table:
+    """只保留 ``date >= min_date`` 的行（删除过期数据）。"""
+    table = _as_daily(table)
+    mask = pc.greater_equal(table.column("date"), pa.scalar(int(min_date), pa.int32()))
+    return table.filter(mask)
+
+
+def _last_per_code(codes: np.ndarray, dates: np.ndarray) -> np.ndarray:
+    """返回每只代码最后一行（按 date 最大）在原数组中的下标。"""
+    order = np.lexsort((dates, codes))
+    sorted_codes = codes[order]
+    last = np.empty(order.size, dtype=bool)
+    last[-1] = True
+    if order.size > 1:
+        last[:-1] = sorted_codes[:-1] != sorted_codes[1:]
+    return order[last]
+
+
+def last_rows() -> pd.DataFrame:
+    """每只股票最后一行的 code、date、close、volume（供快照校验与缺口判断使用）。"""
+    table = read_daily(columns=["code", "date", "close", "volume"])
+    if table.num_rows == 0:
+        return pd.DataFrame(
+            {
+                "code": pd.Series([], dtype="int32"),
+                "date": pd.Series([], dtype="int32"),
+                "close": pd.Series([], dtype="int32"),
+                "volume": pd.Series([], dtype="int64"),
+            }
+        )
+    codes = table.column("code").to_numpy(zero_copy_only=False)
+    dates = table.column("date").to_numpy(zero_copy_only=False)
+    idx = _last_per_code(codes, dates)
+    picked = table.take(pa.array(idx, type=pa.int64())).to_pandas()
+    return picked.reset_index(drop=True)
+
+
+def _to_cents(values: np.ndarray) -> np.ndarray:
+    """元 → 分：四舍五入（半入），加 1e-6 分噪声吸收 10.005 这类浮点误差（N4）。"""
+    return np.floor(values * 100.0 + 0.5 + 1e-6).astype(np.int64)
+
+
+def _round_half_up(values: np.ndarray) -> np.ndarray:
+    """非负数值四舍五入为 int64（不用 np.rint 的银行家舍入）。"""
+    return np.floor(values + 0.5).astype(np.int64)
+
+
+def normalize_bars(df: pd.DataFrame) -> pa.Table:
+    """把以元为单位的标准列 DataFrame 转成 SCHEMA 表（§3.2）。
+
+    要求列：code、date、open、high、low、close、preclose、volume、amount（is_st 可选，默认 0）。
+    价格为元（float）→ 分（int32，四舍五入）；volume 为股（int64）；amount 为元（int64 取整）。
+    缺失或非数值的必需字段抛出 ``DataIntegrityError``。
+    """
+    missing = [c for c in _BAR_REQUIRED if c not in df.columns]
+    if missing:
+        raise DataIntegrityError(f"缺少标准列：{missing}")
+    n = len(df)
+    if n == 0:
+        return pa.table({name: pa.array([], type=SCHEMA.field(name).type) for name in SCHEMA.names})
+    codes = pd.to_numeric(df["code"], errors="raise").to_numpy(dtype=np.int64)
+    dates = pd.to_numeric(df["date"], errors="raise").to_numpy(dtype=np.int64)
+    prices = {col: pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=np.float64) for col in PRICE_COLUMNS}
+    volume = pd.to_numeric(df["volume"], errors="coerce").to_numpy(dtype=np.float64)
+    amount = pd.to_numeric(df["amount"], errors="coerce").to_numpy(dtype=np.float64)
+    bad = np.zeros(n, dtype=bool)
+    for arr in (*prices.values(), volume, amount):
+        bad |= ~np.isfinite(arr)
+    if bad.any():
+        raise DataIntegrityError(f"存在 {int(bad.sum())} 行缺失或非数值的价格/成交数据")
+    if "is_st" in df.columns:
+        is_st = (pd.to_numeric(df["is_st"], errors="coerce").fillna(0).to_numpy() != 0).astype(np.int8)
+    else:
+        is_st = np.zeros(n, dtype=np.int8)
+    table = pa.table(
+        {
+            "code": pa.array(codes, pa.int32()),
+            "date": pa.array(dates, pa.int32()),
+            "open": pa.array(_to_cents(prices["open"]), pa.int32()),
+            "high": pa.array(_to_cents(prices["high"]), pa.int32()),
+            "low": pa.array(_to_cents(prices["low"]), pa.int32()),
+            "close": pa.array(_to_cents(prices["close"]), pa.int32()),
+            "preclose": pa.array(_to_cents(prices["preclose"]), pa.int32()),
+            "volume": pa.array(_round_half_up(volume), pa.int64()),
+            "amount": pa.array(_round_half_up(amount), pa.int64()),
+            "is_st": pa.array(is_st, pa.int8()),
+        }
+    )
+    return _sort_daily(table.cast(SCHEMA))
+
+
+def _sort_daily(table: pa.Table) -> pa.Table:
+    """按 (code, date) 升序、同主键保持原顺序（稳定）排序。"""
+    if table.num_rows <= 1:
+        return table
+    codes = table.column("code").to_numpy(zero_copy_only=False)
+    dates = table.column("date").to_numpy(zero_copy_only=False)
+    order = np.lexsort((np.arange(table.num_rows), dates, codes))
+    return table.take(pa.array(order, type=pa.int64()))
+
+
+def read_gbase() -> pd.DataFrame:
+    """读取 g_base.parquet（code:int32, g_base:float64）；文件不存在时返回空表。"""
+    path = config.PATHS.gbase_file
+    if not path.exists():
+        return pd.DataFrame({"code": pd.Series([], dtype="int32"), "g_base": pd.Series([], dtype="float64")})
+    table = pq.read_table(path)
+    if table.schema.names != GBASE_SCHEMA.names:
+        raise DataSourceError(f"g_base.parquet 列不匹配：{table.schema.names}")
+    return table.to_pandas().astype({"code": "int32", "g_base": "float64"})
+
+
+def write_gbase(df: pd.DataFrame) -> Path:
+    """原子写入 g_base.parquet（code:int32, g_base:float64），按 code 升序。"""
+    if not isinstance(df, pd.DataFrame) or not {"code", "g_base"}.issubset(df.columns):
+        raise ValueError("write_gbase 需要包含 code、g_base 两列的 DataFrame")
+    frame = df.loc[:, ["code", "g_base"]].copy()
+    frame["code"] = pd.to_numeric(frame["code"], errors="raise").astype(np.int64)
+    frame["g_base"] = pd.to_numeric(frame["g_base"], errors="raise").astype(np.float64)
+    frame = frame.sort_values("code", kind="stable").reset_index(drop=True)
+    table = pa.table(
+        {
+            "code": pa.array(frame["code"].to_numpy(), pa.int32()),
+            "g_base": pa.array(frame["g_base"].to_numpy(), pa.float64()),
+        }
+    ).cast(GBASE_SCHEMA)
+    return _write_atomic(table, config.PATHS.gbase_file)

@@ -72,6 +72,7 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 
 ## T03 Parquet 存储层
 
+- **状态**：✅ 已完成（2026-12-24）· 交付说明见 `reports/T03_delivery.md` · `tests/test_storage.py` 14 passed + 1 perf（3,400 × 1,250：普通 74.04MB / DELTA 63.48MB）
 - **依赖**：T01
 - **输入**：DESIGN_SPEC §3.2、§3.8
 - **输出**（`data_manager.py`）：
@@ -81,10 +82,10 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
   - `normalize_bars(df) -> pa.Table`：把以元为单位的标准列 DataFrame 转换为 SCHEMA
   - `read_gbase() / write_gbase(df)`
 - **验收**：
-  - [ ] 写入后读取，dtype 与 SCHEMA 完全一致；10.005 元转换为 1001 分（四舍五入，不受浮点误差影响）
-  - [ ] upsert 重复数据后行数不变，且保留新值
-  - [ ] 模拟写入过程中抛异常：原文件不受影响，`.bak` 存在
-  - [ ] 写入 3,400 × 1,250 行的随机游走合成数据，在交付说明中记录文件大小以及启用 DELTA 前后的对比（真实数据在 T05 验收）
+  - [x] 写入后读取，dtype 与 SCHEMA 完全一致；10.005 元转换为 1001 分（四舍五入，不受浮点误差影响）（`test_write_read_schema_dtypes_exact`、`test_normalize_bars_half_up_rounding`）
+  - [x] upsert 重复数据后行数不变，且保留新值（`test_upsert_dedupes_and_prefers_new`）
+  - [x] 模拟写入过程中抛异常：原文件不受影响，`.bak` 存在（`test_write_daily_failure_keeps_old_file_and_backup`）
+  - [x] 写入 3,400 × 1,250 行的随机游走合成数据，在交付说明中记录文件大小以及启用 DELTA 前后的对比（`test_perf_write_market_and_compare_delta`：74.04MB vs 63.48MB，写入约 5 秒；真实数据在 T05 验收）
 
 ## T04 复权推导与 `load_panel`
 
