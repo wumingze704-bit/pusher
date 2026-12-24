@@ -255,17 +255,18 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 
 ## T15 微信推送 `notifier.py`
 
+- **状态**：✅ 已完成（2026-12-24）· 交付说明见 `reports/T15_delivery.md` · `tests/test_notifier.py` 19 passed（含 6 个 golden 文件）+ 1 live（真实发送成功，日志只出现 `AT_h***`）
 - **依赖**：T01（格式化部分依赖 T11、T13 的数据类；如果这两个任务尚未完成，按 §8 的定义先写测试替身）
 - **输入**：DESIGN_SPEC §5
 - **输出**：`send_markdown`、`format_daily`、`send_daily`、`send_correction`、`format_alert`、`send_alert`、`send_report`
 - **验收**：
-  - [ ] mock `requests.post`：返回 code=1000 → True；超时 3 次 → False，并写入 `logs/unsent/`
-  - [ ] `send_alert` 在网络异常和格式化异常时都不向外抛出异常
-  - [ ] golden 文件测试：有候选（正常）、有候选（减半）、有候选（暂停）、空仓观望、更正、告警六种情况
-  - [ ] 卡片显示止损亏损（含费）和往返费用（金额及占仓位的比例）；参考股数为 0 时显示 1 手止损亏损（含费）的金额和比例；简表最多 20 行；超过 30,000 字符时截断简表
-  - [ ] 推送末尾的操作纪律包含"成交当天收盘低于止损价时，次日开盘直接卖出"
-  - [ ] 日志和告警内容中不出现完整 token
-  - [ ] live：`python main.py notify-test` 能在手机上收到消息，markdown 渲染正常（T17 完成后验证）
+  - [x] mock `requests.post`：返回 code=1000 → True；超时 3 次 → False，并写入 `logs/unsent/`（`test_send_markdown_success_payload`、`test_send_markdown_retries_then_unsent`：首次 + 3 次重试共 4 次尝试）
+  - [x] `send_alert` 在网络异常和格式化异常时都不向外抛出异常（`test_send_alert_never_raises`）
+  - [x] golden 文件测试：有候选（正常）、有候选（减半）、有候选（暂停）、空仓观望、更正、告警六种情况（`tests/fixtures/golden/*.md`，`test_golden_*`）
+  - [x] 卡片显示止损亏损（含费）和往返费用（金额及占仓位的比例）；参考股数为 0 时显示 1 手止损亏损（含费）的金额和比例；简表最多 20 行；超过 30,000 字符时截断简表（`test_daily_report_contains_required_lines`、`test_compact_list_limited_to_20_rows`、`test_content_over_30000_chars_truncates_compact_list`）
+  - [x] 推送末尾的操作纪律包含"成交当天收盘低于止损价时，次日开盘直接卖出"（golden 文件与 `test_daily_report_contains_required_lines`）
+  - [x] 日志和告警内容中不出现完整 token（`test_send_markdown_retries_then_unsent`、`test_format_alert_redacts_token_and_truncates_traceback`）
+  - [ ] live：`python main.py notify-test` 能在手机上收到消息，markdown 渲染正常（T17 完成后验证；T15 已用 `test_live_send_markdown` 实测 `send_markdown` 真实送达，耗时 0.45 秒）
 
 ## T16 次日除权检查
 
