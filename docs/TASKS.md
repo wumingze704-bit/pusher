@@ -49,6 +49,7 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 
 ## T02 交易日历、BaoStock 会话与股票元数据
 
+- **状态**：✅ 已完成（2026-12-24）· 交付说明见 `reports/T02_delivery.md` · 本机 Python 3.12.10（`.venv`）：`tests/test_data_manager.py` 38 passed，live 2 项实测通过（BaoStock 日历 1,701 个交易日、主板 3,490 只含 297 只已退市）
 - **依赖**：T01
 - **输入**：DESIGN_SPEC §2.3、§2.4、§3.1、§3.2（meta、calendar）
 - **输出**（`data_manager.py`）：
@@ -57,17 +58,17 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
   - `is_main_board(code)`、`parse_bs_code("sh.600000") -> 600000`、`to_bs_code(600000) -> "sh.600000"`
   - `refresh_meta_safe()`：刷新 `meta.parquet`（包含已退市股票），失败时返回缓存并记录警告
 - **验收**：
-  - [ ] `is_main_board`：600/601/603/605/000/001/002/003 为 True；300/301/688/689/830/430/920/900/200 为 False
-  - [ ] 用 fixture 日历测试：`prev_open / next_open / nth_back` 在跨周末、跨国庆长假时正确
-  - [ ] mock 测试回退顺序：BaoStock 失败 → 使用新浪；两者都失败 → 使用缓存并产生警告；缓存不覆盖今天 → 抛异常
-  - [ ] `bs_query` mock 测试：
+  - [x] `is_main_board`：600/601/603/605/000/001/002/003 为 True；300/301/688/689/830/430/920/900/200 为 False（`test_is_main_board`）
+  - [x] 用 fixture 日历测试：`prev_open / next_open / nth_back` 在跨周末、跨国庆长假时正确（`test_calendar_*`）
+  - [x] mock 测试回退顺序：BaoStock 失败 → 使用新浪；两者都失败 → 使用缓存并产生警告；缓存不覆盖今天 → 抛异常（`test_get_calendar_*`）
+  - [x] `bs_query` mock 测试（`test_bs_query_*`）：
     - 返回非 0 错误码（如 `10002007`）→ 重新登录后重试成功
     - 读取到一半时报错 → 已读部分被丢弃，重试后返回完整结果
     - `socket.timeout` → 重新登录后重试
     - 连续 3 次失败 → 抛出 `DataSourceError`，**不返回空 DataFrame**
     - 第 200 次请求后登录次数加 1
-  - [ ] 超时测试：在测试中启动一个只接受连接、从不回复的本地 socket，用 monkeypatch 把 baostock 的服务器地址指向它（实现时确认 baostock 中服务器地址常量的名称），把超时设为 2 秒，`bs_query` 应在约 2 秒后按超时处理，而不是一直卡住。在交付说明中报告 baostock 是否遵守 `socket.setdefaulttimeout`
-  - [ ] live：2025-10-01 为非交易日，2025-09-30 为交易日；`refresh_meta_safe()` 返回 3,000–3,600 只主板股票，并包含 `out_date > 0` 的已退市股票
+  - [x] 超时测试：本地哑 socket（`baostock.common.contants.BAOSTOCK_SERVER_IP / BAOSTOCK_SERVER_PORT`）+ `BS_TIMEOUT=2` → 2.03 秒抛出 `DataSourceError`（`test_bs_query_timeout_with_silent_local_socket`）；**baostock 0.9.4 遵守 `socket.setdefaulttimeout`**（`connect()`/`recv()` 未显式传 timeout）
+  - [x] live：2025-10-01 为非交易日，2025-09-30 为交易日；`refresh_meta_safe()` 返回 3,490 只主板股票（其中 297 只 `out_date > 0`）（`test_live_calendar_2025_october`、`test_live_refresh_meta_safe` 实测通过）
 
 ## T03 Parquet 存储层
 
