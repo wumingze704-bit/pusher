@@ -89,16 +89,17 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 
 ## T04 复权推导与 `load_panel`
 
+- **状态**：✅ 已完成（2026-12-24）· 交付说明见 `reports/T04_delivery.md` · `tests/test_load_panel.py` 16 passed
 - **依赖**：T03
 - **输入**：DESIGN_SPEC §3.3、§3.7
 - **输出**（`data_manager.py`）：`Panel`；`compute_g(codes, close, preclose, g_base) -> np.ndarray`（float64，顺序累乘）；`load_panel(n_bars, end_date)`：先用全部历史的四列计算 G 再截取，长表转宽表（不用 `pivot_table`），停牌填充，生成后复权 OHLC（float32）、复权成交量、`lim` 标志、`listed_days`
 - **验收**：
-  - [ ] 合成测试：第 5 天 10 转 10（preclose = 前收盘 / 2）→ 后复权收盘价序列连续，第 5 天 `G` 变为原来的 2 倍
-  - [ ] 合成测试：第 5 天每股派现 0.5 元，推导出的前复权价与手工计算一致
-  - [ ] 停牌 3 天后复牌：G 不变，`traded` 标记正确
-  - [ ] **锚点一致**：`load_panel(n_bars=400)` 与 `load_panel(n_bars=None)` 在重叠区间内的 `g`、`open/high/low/close` **逐位相等**
-  - [ ] **删除过期数据**：模拟删除最早 100 天并更新 g_base，剩余行的 `g` 与删除前逐位相等
-  - [ ] `lim` 各个位与按整数分手工判断的结果一致；`r < 0.999` 的异常会被记录
+  - [x] 合成测试：第 5 天 10 转 10（preclose = 前收盘 / 2）→ 后复权收盘价序列连续，第 5 天 `G` 变为原来的 2 倍（`test_compute_g_share_split_doubles_g`、`test_load_panel_share_split_post_adjusted_continuous_and_dtypes`）
+  - [x] 合成测试：第 5 天每股派现 0.5 元，推导出的前复权价与手工计算一致（`test_compute_g_cash_dividend_matches_manual`、`test_load_panel_cash_dividend_forward_adjusted_price_matches_manual`）
+  - [x] 停牌 3 天后复牌：G 不变，`traded` 标记正确（`test_load_panel_suspension_fills_price_and_keeps_g`）
+  - [x] **锚点一致**：`load_panel(n_bars=400)` 与 `load_panel(n_bars=None)` 在重叠区间内的 `g`、`open/high/low/close` **逐位相等**（`test_load_panel_anchor_consistency_bitwise`，另含 `end_date` 截断）
+  - [x] **删除过期数据**：模拟删除最早 100 天并更新 g_base，剩余行的 `g` 与删除前逐位相等（`test_prune_with_gbase_keeps_g_bitwise`：删除前 200 天，`np.array_equal` 逐位比较 13 个字段）
+  - [x] `lim` 各个位与按整数分手工判断的结果一致；`r < 0.999` 的异常会被记录（`test_load_panel_lim_bits_match_manual_cents`、`test_load_panel_logs_ratio_anomalies`、`test_find_g_anomalies_flags_bad_ratios_only`）
 
 ## T05 冷启动建库与首次数据核对
 
@@ -122,13 +123,14 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 
 ## T06 每日快照获取与校验
 
+- **状态**：✅ 已完成（2026-12-24）· 交付说明见 `reports/T06_delivery.md` · `tests/test_snapshot.py` 12 passed + 1 live（默认跳过）· fixture：`tests/fixtures/snapshot_em.parquet`
 - **依赖**：T03
 - **输入**：DESIGN_SPEC §2.3、§3.5 第 2 步
 - **输出**（`data_manager.py`）：`fetch_snapshot_em(today)`（AKShare 适配，输出标准列，成交量手转股，按名称判断 ST）、`validate_snapshot(snap, last_rows) -> list[str]`（致命问题抛出 `DataIntegrityError`，非致命问题以警告列表返回）
 - **验收**：
-  - [ ] 在任一交易日盘后录制一份真实快照，保存为 `tests/fixtures/snapshot_em.parquet`；基于它测试列映射、单位转换、主板筛选和停牌剔除
-  - [ ] 注入"与上一日完全相同"的数据 → 抛出旧数据错误；行数只有 50% → 抛错；1 只股票 low > high → 该行被剔除并产生警告
-  - [ ] live：在东京服务器上实际调用成功，记录耗时和返回行数
+  - [x] 在任一交易日盘后录制一份真实快照，保存为 `tests/fixtures/snapshot_em.parquet`；基于它测试列映射、单位转换、主板筛选和停牌剔除（`test_normalize_snapshot_fixture_columns_units_and_filters`：5,583 行 → 主板有成交 3,184 只；**数据来源说明见交付说明 D-T06-1**：本机 IP 被东财 push2 限流，用同时段新浪快照按东财列布局重建）
+  - [x] 注入"与上一日完全相同"的数据 → 抛出旧数据错误；行数只有 50% → 抛错；1 只股票 low > high → 该行被剔除并产生警告（`test_validate_snapshot_rejects_stale_data`、`test_validate_snapshot_rejects_insufficient_rows`、`test_validate_snapshot_drops_bad_row_with_warning`；另有剔除 > 1% 报错、ST/新股不检查涨跌幅）
+  - [ ] live：在东京服务器上实际调用成功，记录耗时和返回行数（`test_live_fetch_snapshot_em` 已写好，默认跳过；本机 IP 被东财限流未能在本机实测，待 T18 在东京服务器执行）
 
 ## T07 每日增量更新
 
@@ -177,32 +179,34 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 
 ## T10 ZigZag 与 VCP 判定
 
+- **状态**：✅ 已完成（2026-12-24，作为 T11 的前置任务一并实现）· 交付说明见 `reports/T10_delivery.md` · `tests/test_vcp_pattern.py` 15 passed
 - **依赖**：T09
 - **输入**：DESIGN_SPEC §4.4
-- **输出**（`vcp_engine.py`）：`zigzag`、`VcpPattern`、`detect_vcp`
+- **输出**（`vcp_engine.py`）：`zigzag`、`VcpPattern`、`detect_vcp`（另提供 `detect_vcp_detail` 返回拒绝原因）
 - **验收**：
-  - [ ] ZigZag：+10% / −6% 交替的锯齿序列，δ=5%，拐点位置和类型与手工结果一致且严格交替；在最后一根之前截断时，已确认的拐点不变
-  - [ ] 正样本：25% → 12% → 5% 三次收缩，返回的 n=3、depths、pivot 正确
-  - [ ] 最后一次收缩只有 3%（小于 δ）时也能识别
-  - [ ] 负样本各至少 1 个，并断言拒绝原因：收缩不递减、第一次回撤 45%、最后一次回撤 12%、已突破枢轴、低点下移 5%、只有 1 次收缩、窗口内有 NaN
-  - [ ] 输入整体乘以 3.7 后结果相同；float32 输入与 float64 输入结果相同
-  - [ ] 单次调用 < 0.2ms（150 根）
+  - [x] ZigZag：+10% / −6% 交替的锯齿序列，δ=5%，拐点位置和类型与手工结果一致且严格交替；在最后一根之前截断时，已确认的拐点不变（`test_zigzag_sawtooth_pivots_alternate_and_match_manual`、`test_zigzag_truncation_keeps_confirmed_pivots`）
+  - [x] 正样本：25% → 12% → 5% 三次收缩，返回的 n=3、depths、pivot 正确（`test_detect_vcp_positive_three_contractions`）
+  - [x] 最后一次收缩只有 3%（小于 δ）时也能识别（`test_last_contraction_below_delta_is_recognized`）
+  - [x] 负样本各至少 1 个，并断言拒绝原因：收缩不递减、第一次回撤 45%、最后一次回撤 12%、已突破枢轴、低点下移 5%、只有 1 次收缩、窗口内有 NaN（`test_detect_vcp_negative_cases_report_reason` 6 组参数化 + `test_detect_vcp_rejects_nan_and_short_window`）
+  - [x] 输入整体乘以 3.7 后结果相同；float32 输入与 float64 输入结果相同（`test_scale_invariance_and_float_dtype`）
+  - [x] 单次调用 < 0.2ms（150 根）（`test_detect_vcp_single_call_under_0_2ms`）
 
 ## T11 条件单参数、参考股数与实盘扫描
 
+- **状态**：✅ 已完成（2026-12-24）· 交付说明见 `reports/T11_delivery.md` · `tests/test_vcp_orders.py` 25 passed
 - **依赖**：T10
 - **输入**：DESIGN_SPEC §4.5、§4.7、§4.8
 - **输出**（`vcp_engine.py`）：`OrderPlan`、`Reject`、`position_size`、`build_order`、`Candidate`、`ScanResult`、`scan`。本任务中 `scan` 的闸门状态固定为"正常"（mult=1），T13 再接入 `market_regime`
 - **验收**（表驱动测试）：
-  - [ ] `build_order`：正常情况；触发价 ≥ 涨停价被拒绝；限价被涨停价截断；止损距离 < 4% 时放宽到 4%；> 8% 时收紧到 8%；1 手金额超过本金时被拒绝（开关关闭时不拒绝）
-  - [ ] `position_size`：正常；不足 1 手但 1 手风险 ≤ 2.5% → 100 股；1 手风险 > 2.5% → 0 股，但候选股仍然输出并带有 1 手风险金额；现金约束；mult 为 0.5 时股数减半；mult 为 0 时为 0
-  - [ ] 本金 20,000 元、闸门正常、费用含最低 5 元：股价 15 元、止损 5% → 300 股（不含费用时为 400 股）；65 元、止损 5% → 100 股；65 元、止损 8% → 0 股；120 元、止损 4% → 100 股；122 元、止损 4% → 0 股
-  - [ ] 兜底上限乘以闸门系数：mult=0.5 时，1 手止损亏损（含费）≤ 250 元 → 100 股，> 250 元 → 0 股
-  - [ ] 现金检查使用实际买入费用：15 元买 1 手需要 1,505.02 元（含 5 元佣金和过户费），现金 1,506 元 → 100 股，现金 1,505 元 → 0 股
-  - [ ] `OrderPlan` 中的 `ref_loss`、`one_lot_risk` 包含往返费用；`est_roundtrip_fee`、`fee_pct` 与 `roundtrip_cost` 的计算一致
-  - [ ] 浮点噪声：枢轴值为 12.339999（float32 误差）时触发价为 12.35
-  - [ ] 所有输出满足 `stop < trigger ≤ buy_limit ≤ limit_up_next`、`stop > down_next`、股数是 100 的整数倍，价格按整数分比较
-  - [ ] `scan` 在合成面板上返回漏斗计数，且计数逐级不增；排序和"优先"标记正确
+  - [x] `build_order`：正常情况；触发价 ≥ 涨停价被拒绝；限价被涨停价截断；止损距离 < 4% 时放宽到 4%；> 8% 时收紧到 8%；1 手金额超过本金时被拒绝（开关关闭时不拒绝）——`test_build_order_*` 共 10 个
+  - [x] `position_size`：正常；不足 1 手但 1 手风险 ≤ 2.5% → 100 股；1 手风险 > 2.5% → 0 股，但候选股仍然输出并带有 1 手风险金额；现金约束；mult 为 0.5 时股数减半；mult 为 0 时为 0（`test_position_size_*`、`test_build_order_unaffordable_one_lot_rejected_unless_switch_off`）
+  - [x] 本金 20,000 元、闸门正常、费用含最低 5 元：股价 15 元、止损 5% → 300 股（不含费用时为 400 股）；65 元、止损 5% → 100 股；65 元、止损 8% → 0 股；120 元、止损 4% → 100 股；122 元、止损 4% → 0 股（`test_position_size_table`、`test_position_size_without_fees_is_400_shares`）
+  - [x] 兜底上限乘以闸门系数：mult=0.5 时，1 手止损亏损（含费）≤ 250 元 → 100 股，> 250 元 → 0 股（`test_position_size_one_lot_cap_scaled_by_regime_mult`）
+  - [x] 现金检查使用实际买入费用：15 元买 1 手需要 1,505.02 元（含 5 元佣金和过户费），现金 1,506 元 → 100 股，现金 1,505 元 → 0 股（`test_position_size_cash_check_uses_actual_buy_cost`）
+  - [x] `OrderPlan` 中的 `ref_loss`、`one_lot_risk` 包含往返费用；`est_roundtrip_fee`、`fee_pct` 与 `roundtrip_cost` 的计算一致（`test_build_order_normal_case`、`test_build_order_outputs_satisfy_price_and_lot_constraints`）
+  - [x] 浮点噪声：枢轴值为 12.339999（float32 误差）时触发价为 12.35（`test_build_order_float32_pivot_noise`）
+  - [x] 所有输出满足 `stop < trigger ≤ buy_limit ≤ limit_up_next`、`stop > down_next`、股数是 100 的整数倍，价格按整数分比较（`test_build_order_outputs_satisfy_price_and_lot_constraints` 随机 200 组）
+  - [x] `scan` 在合成面板上返回漏斗计数，且计数逐级不增；排序和"优先"标记正确（`test_scan_single_candidate_funnel_and_fields`、`test_scan_sorts_candidates_and_builds_compact_list`、`test_scan_prefilter_pass_without_pattern_reports_rejects`、`test_scan_result_formats_with_notifier`）
 
 ## T12 回测核心与自动审计
 
