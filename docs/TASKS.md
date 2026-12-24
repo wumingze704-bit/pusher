@@ -135,17 +135,18 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 
 ## T07 每日增量更新
 
+- **状态**：✅ 已完成（2026-12-25）· 交付说明见 `reports/T07_delivery.md` · `tests/test_daily_update.py` 14 passed · 真实规模冒烟 RSS 138.2MB
 - **依赖**：T04、T05、T06
 - **输入**：DESIGN_SPEC §3.5
 - **输出**（`data_manager.py`）：`daily_update(today, source="em"|"bs", force)`、`UpdateReport`、pending_verify 处理逻辑、删除过期数据前更新 g_base
 - **验收**（mock 两个数据源，使用临时目录）：
-  - [ ] 正常追加 1 天；同一天重复运行时行数不变
-  - [ ] 库中缺 2 个交易日 → 先用 BaoStock 回补这 2 天，再追加今天
-  - [ ] 单只股票复牌 → 只对该股票调用回补
-  - [ ] 1 只股票 preclose ≠ 最后收盘价 → 出现在 `ex_events` 中，`load_panel` 的复权结果正确
-  - [ ] r = 0.9 → 进入 pending_verify
-  - [ ] 超过 1,250 天的数据被删除，删除后剩余行的 G 不变
-  - [ ] live：对全量真实库执行一次每日更新，`ru_maxrss` ≤ 400MB
+  - [x] 正常追加 1 天；同一天重复运行时行数不变（`test_daily_update_appends_one_day_and_is_idempotent`、`test_daily_update_force_rerun_keeps_single_row_per_key`）
+  - [x] 库中缺 2 个交易日 → 先用 BaoStock 回补这 2 天，再追加今天（`test_daily_update_backfills_market_gap_then_appends_today`）
+  - [x] 单只股票复牌 → 只对该股票调用回补（`test_daily_update_refills_single_stock_gap`、`test_daily_update_ignores_suspended_stock_without_filling`）
+  - [x] 1 只股票 preclose ≠ 最后收盘价 → 出现在 `ex_events` 中，`load_panel` 的复权结果正确（`test_daily_update_detects_ex_event_and_panel_stays_continuous`）
+  - [x] r = 0.9 → 进入 pending_verify（`test_daily_update_ratio_out_of_range_goes_to_pending_verify`、`test_daily_update_pending_verify_keeps_failed_codes`、`test_pending_verify_caps_at_50_per_run`）
+  - [x] 超过 1,250 天的数据被删除，删除后剩余行的 G 不变（`test_daily_update_prunes_old_rows_and_keeps_g_bitwise`）
+  - [x] live：对全量真实库执行一次每日更新，`ru_maxrss` ≤ 400MB（真实全量库 + 合成快照：396 万行、RSS 138.2MB；东财接口本机 IP 被限流，`source="em"` 的 live 待 T18）
 
 ## T08 补跑、每日抽检、周对账
 

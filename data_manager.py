@@ -816,23 +816,103 @@ def _last_per_code(codes: np.ndarray, dates: np.ndarray) -> np.ndarray:
     return order[last]
 
 
-def last_rows() -> pd.DataFrame:
-    """每只股票最后一行的 code、date、close、volume（供快照校验与缺口判断使用）。"""
-    table = read_daily(columns=["code", "date", "close", "volume"])
-    if table.num_rows == 0:
-        return pd.DataFrame(
-            {
-                "code": pd.Series([], dtype="int32"),
-                "date": pd.Series([], dtype="int32"),
-                "close": pd.Series([], dtype="int32"),
-                "volume": pd.Series([], dtype="int64"),
-            }
-        )
-    codes = table.column("code").to_numpy(zero_copy_only=False)
-    dates = table.column("date").to_numpy(zero_copy_only=False)
-    idx = _last_per_code(codes, dates)
-    picked = table.take(pa.array(idx, type=pa.int64())).to_pandas()
-    return picked.reset_index(drop=True)
+def _empty_last_rows() -> pd.DataFrame:
+    """空的 last_rows 结果（列与 dtype 固定）。"""
+    return pd.DataFrame(
+        {
+            "code": pd.Series([], dtype="int32"),
+            "date": pd.Series([], dtype="int32"),
+            "close": pd.Series([], dtype="int32"),
+            "volume": pd.Series([], dtype="int64"),
+        }
+    )
+
+
+_SCAN_BATCH_ROWS: int = 65536  # 流式扫描 daily.parquet 的批大小（单线程，约 2.6MB/批）
+
+
+def _iter_file_batches(path: Path, columns: list[str] | None = None):
+    """按小批单线程流式读取 daily.parquet，用于控制内存峰值（``columns=None`` 时转为 SCHEMA 表）。"""
+    reader = pq.ParquetFile(path)
+    try:
+        for batch in reader.iter_batches(batch_size=_SCAN_BATCH_ROWS, columns=columns, use_threads=False):
+            table = pa.Table.from_batches([batch])
+            yield table if columns is not None else table.cast(SCHEMA)
+    finally:
+        reader.close()
+
+
+def _oldest_date(path: Path) -> int | None:
+    """daily.parquet 的最早日期（读行组统计信息，不加载数据）；统计缺失时返回 None。"""
+    metadata = pq.ParquetFile(path).metadata
+    index = SCHEMA.get_field_index("date")
+    best: int | None = None
+    for i in range(metadata.num_row_groups):
+        stats = metadata.row_group(i).column(index).statistics
+        if stats is not None and stats.has_min_max:
+            value = int(stats.min)
+            best = value if best is None else min(best, value)
+    return best
+
+
+def _release_arrow_memory() -> None:
+    """把 Arrow 内存池中已释放的页还给操作系统（否则 RSS 只增不减，影响内存验收）。"""
+    try:
+        pa.default_memory_pool().release_unused()
+    except Exception:  # noqa: BLE001 - 释放失败不影响功能
+        logger.debug("Arrow 内存池释放失败", exc_info=True)
+
+
+def _update_latest(latest: dict[int, tuple[int, int, int]], codes, dates, close, volume) -> None:
+    """把一批行按代码归并进 ``latest``（同一代码保留日期更大的那一行）。"""
+    if codes.size == 0:
+        return
+    if codes.size > 1 and np.any(codes[1:] < codes[:-1]):  # 未按 code 排序：逐行更新
+        for code, day, close_c, vol in zip(codes.tolist(), dates.tolist(), close.tolist(), volume.tolist()):
+            prev = latest.get(code)
+            if prev is None or day >= prev[0]:
+                latest[code] = (day, close_c, vol)
+        return
+    ends = np.flatnonzero(np.r_[codes[1:] != codes[:-1], True])
+    for idx in ends:
+        code = int(codes[idx])
+        prev = latest.get(code)
+        if prev is None or int(dates[idx]) >= prev[0]:
+            latest[code] = (int(dates[idx]), int(close[idx]), int(volume[idx]))
+
+
+def last_rows(before: int | None = None) -> pd.DataFrame:
+    """每只股票最后一行的 code、date、close、volume（供快照校验与缺口判断使用）。
+
+    ``before`` 不为 None 时只考虑 ``date < before`` 的行（同一天 ``--force`` 重跑时看今天之前的状态）。
+    按行组分块流式读取（每块约 11MB），内存与股票数成正比而不是行数。
+    """
+    date_to = None if before is None else int(before) - 1
+    path = config.PATHS.daily_file
+    if not path.exists():
+        raise DataSourceError(f"数据文件不存在：{path.name}（请先执行冷启动）")
+    latest: dict[int, tuple[int, int, int]] = {}
+    for table in _iter_file_batches(path, ["code", "date", "close", "volume"]):
+        codes = table.column("code").to_numpy(zero_copy_only=False)
+        dates = table.column("date").to_numpy(zero_copy_only=False)
+        close = table.column("close").to_numpy(zero_copy_only=False)
+        volume = table.column("volume").to_numpy(zero_copy_only=False)
+        if date_to is not None:
+            keep = dates <= date_to
+            codes, dates, close, volume = codes[keep], dates[keep], close[keep], volume[keep]
+        _update_latest(latest, codes, dates, close, volume)
+    _release_arrow_memory()
+    if not latest:
+        return _empty_last_rows()
+    ordered = sorted(latest.items())
+    return pd.DataFrame(
+        {
+            "code": np.array([code for code, _ in ordered], dtype=np.int32),
+            "date": np.array([item[0] for _, item in ordered], dtype=np.int32),
+            "close": np.array([item[1] for _, item in ordered], dtype=np.int32),
+            "volume": np.array([item[2] for _, item in ordered], dtype=np.int64),
+        }
+    )
 
 
 def _to_cents(values: np.ndarray) -> np.ndarray:
@@ -2031,17 +2111,20 @@ def _code_slabs(path: Path) -> dict[int, tuple[int, int]]:
 
 
 def _rewrite_delta(path: Path) -> None:
-    """把已写好的 ``daily.parquet.tmp`` 流式重写为价格列 DELTA 编码（§3.8 的 100MB 上限）。"""
+    """把已写好的 ``daily.parquet.tmp`` 流式重写为价格列 DELTA 编码（§3.8 的 100MB 上限）。
+
+    读句柄必须在 ``os.replace`` 之前关闭，否则 Windows 上无法替换目标文件。
+    """
     new_tmp = path.with_name(path.name + ".delta")
-    reader = pq.ParquetFile(path)
     try:
         with pq.ParquetWriter(new_tmp, SCHEMA, **_writer_kwargs(True)) as writer:
-            for batch in reader.iter_batches(batch_size=_MERGE_ROW_GROUP):
-                writer.write_table(pa.Table.from_batches([batch]).cast(SCHEMA))
+            for table in _iter_file_batches(path):
+                writer.write_table(table)
         os.replace(new_tmp, path)
     except Exception:
         _unlink_quiet(new_tmp)
         raise
+    _release_arrow_memory()
 
 
 def _finalize_daily_tmp(tmp: Path, rows: int) -> tuple[int, float]:
@@ -2057,42 +2140,103 @@ def _finalize_daily_tmp(tmp: Path, rows: int) -> tuple[int, float]:
     return int(rows), round(size_mb, 3)
 
 
-def _merge_coldstart(batch_files: list[Path]) -> tuple[int, float]:
-    """流式合并全部批次（§3.4 第 6 步）：按 code 升序从各批次切片写入 tmp，内存只保留少数批次。
-
-    同一只股票出现在多个批次（崩溃续传后的重复拉取）时保留后写入的那一份；输出按
-    (code, date) 升序、主键唯一，写完后原子替换 daily.parquet。
-    """
+def _iter_batch_groups(batch_files: list[Path]):
+    """按 code 升序产生 ``(code, 该代码的全部行)``：同一代码出现在多个批次时取后写入的那一份。"""
     slabs: dict[int, tuple[int, int, int]] = {}
     for idx, path in enumerate(batch_files):
         for code, (begin, end) in _code_slabs(path).items():
             slabs[code] = (idx, begin, end)
-    daily = config.PATHS.daily_file
-    tmp = daily.with_name(daily.name + ".tmp")
-    tmp.parent.mkdir(parents=True, exist_ok=True)
     cache: dict[int, pa.Table] = {}
-
-    def _table(idx: int) -> pa.Table:
+    for code in sorted(slabs):
+        idx, begin, end = slabs[code]
         if idx not in cache:
             if len(cache) >= _MERGE_CACHE_FILES:
                 cache.pop(next(iter(cache)))
             cache[idx] = pq.read_table(batch_files[idx]).cast(SCHEMA)
-        return cache[idx]
+        yield code, cache[idx].slice(begin, end - begin)
 
-    rows = sum(end - begin for _, begin, end in slabs.values())
+
+def _iter_existing_groups(path: Path):
+    """流式读已有 daily.parquet，按 code 升序产生 ``(code, 该代码的行)``（每次只保留一到两块）。"""
+    pending: pa.Table | None = None
+    for chunk in itertools.chain(_iter_file_batches(path), [None]):
+        if chunk is not None:
+            pending = chunk if pending is None or pending.num_rows == 0 else pa.concat_tables([pending, chunk])
+            if pending.num_rows == 0:
+                continue
+            codes = pending.column("code").to_numpy(zero_copy_only=False)
+            starts, ends = _code_runs(codes)
+            last = len(starts) - 1  # 最后一只可能被截断，留到下一块
+            for i in range(last):
+                yield int(codes[starts[i]]), pending.slice(int(starts[i]), int(ends[i] - starts[i]))
+            tail = int(starts[last])
+            pending = pending.slice(tail) if tail < pending.num_rows else None
+        elif pending is not None and pending.num_rows:
+            codes = pending.column("code").to_numpy(zero_copy_only=False)
+            starts, ends = _code_runs(codes)
+            for s, e in zip(starts, ends):
+                yield int(codes[s]), pending.slice(int(s), int(e - s))
+            pending = None
+
+
+def _merge_code_rows(old: pa.Table, new: pa.Table) -> pa.Table:
+    """同一代码的两组行按 date 归并（新数据优先），按 date 升序、主键唯一。"""
+    merged = pa.concat_tables([old, new])
+    dates = merged.column("date").to_numpy(zero_copy_only=False)
+    order = np.lexsort((np.arange(merged.num_rows), dates))  # 稳定：同一 date 上 old 在前、new 在后
+    sorted_dates = dates[order]
+    keep = np.ones(order.size, dtype=bool)
+    keep[:-1] = sorted_dates[:-1] != sorted_dates[1:]
+    return merged.take(pa.array(order[keep], type=pa.int64()))
+
+
+def _merge_group_streams(existing: Path, batch_files: list[Path]):
+    """按 ``(code, date)`` 归并“已有 daily”与“新批次”两个升序分组流：同一主键新数据优先。"""
+    old_groups = _iter_existing_groups(existing)
+    new_groups = _iter_batch_groups(batch_files)
+    cur_old = next(old_groups, None)
+    cur_new = next(new_groups, None)
+    while cur_old is not None or cur_new is not None:
+        if cur_new is not None and (cur_old is None or cur_new[0] < cur_old[0]):
+            yield cur_new
+            cur_new = next(new_groups, None)
+        elif cur_old is not None and (cur_new is None or cur_old[0] < cur_new[0]):
+            yield cur_old
+            cur_old = next(old_groups, None)
+        else:
+            yield cur_new[0], _merge_code_rows(cur_old[1], cur_new[1])  # 同一代码：逐日归并
+            cur_old = next(old_groups, None)
+            cur_new = next(new_groups, None)
+
+
+def _write_groups(writer: pq.ParquetWriter, groups) -> int:
+    """把 ``(code, 行)`` 分组按顺序写入 ``writer``（攒够 ``_MERGE_ROW_GROUP`` 行写一个 row group）；返回行数。"""
+    buffer: list[pa.Table] = []
+    buffered = 0
+    written = 0
+    for _, table in groups:
+        if table.num_rows == 0:
+            continue
+        buffer.append(table)
+        buffered += table.num_rows
+        if buffered >= _MERGE_ROW_GROUP:
+            writer.write_table(pa.concat_tables(buffer))
+            written += buffered
+            buffer, buffered = [], 0
+    if buffered:
+        writer.write_table(pa.concat_tables(buffer))
+        written += buffered
+    return written
+
+
+def _merge_coldstart(batch_files: list[Path]) -> tuple[int, float]:
+    """流式合并全部批次（§3.4 第 6 步）：按 code 升序逐只写出，内存只保留少数批次文件。"""
+    daily = config.PATHS.daily_file
+    tmp = daily.with_name(daily.name + ".tmp")
+    tmp.parent.mkdir(parents=True, exist_ok=True)
     try:
         with pq.ParquetWriter(tmp, SCHEMA, **_writer_kwargs(False)) as writer:
-            buffer: list[pa.Table] = []
-            buffered = 0
-            for code in sorted(slabs):
-                idx, begin, end = slabs[code]
-                buffer.append(_table(idx).slice(begin, end - begin))
-                buffered += end - begin
-                if buffered >= _MERGE_ROW_GROUP:
-                    writer.write_table(pa.concat_tables(buffer))
-                    buffer, buffered = [], 0
-            if buffer:
-                writer.write_table(pa.concat_tables(buffer))
+            rows = _write_groups(writer, _iter_batch_groups(batch_files))
             if not rows:
                 writer.write_table(_empty_daily())
         return _finalize_daily_tmp(tmp, rows)
@@ -2101,74 +2245,27 @@ def _merge_coldstart(batch_files: list[Path]) -> tuple[int, float]:
         raise
 
 
-def _batch_rows(batch_files: list[Path]) -> pa.Table:
-    """把批次文件读成一张按 (code, date) 去重排序的表（只用于“已有 daily 时并入新行”的小批量场景）。"""
-    if not batch_files:
-        return _empty_daily()
-    tables = [pq.read_table(path).cast(SCHEMA) for path in batch_files]
-    return upsert(_empty_daily(), _sort_daily(pa.concat_tables(tables)))
-
-
-def _merge_into_existing(new_table: pa.Table) -> tuple[int, float]:
-    """把新行并入已有 daily.parquet（流式）：新数据优先，输出按 (code, date) 升序。"""
+def _merge_streams(existing: Path, batch_files: list[Path]) -> tuple[int, float]:
+    """把新批次流式并入已有 daily.parquet：两边都按 code 升序读、逐只写出，同一代码新数据优先。"""
     daily = config.PATHS.daily_file
     tmp = daily.with_name(daily.name + ".tmp")
-    new_table = _sort_daily(_as_daily(new_table))
-    new_codes = np.unique(new_table.column("code").to_numpy(zero_copy_only=False)).astype(np.int32)
-    value_set = pa.array(new_codes, type=pa.int32())
-    written = 0
-    pending: pa.Table | None = None
-    idx = 0
-    reader = pq.ParquetFile(daily)
-
-    def _new_rows(code: int) -> pa.Table:
-        return new_table.filter(pc.equal(new_table.column("code"), pa.scalar(code, pa.int32())))
-
     try:
         with pq.ParquetWriter(tmp, SCHEMA, **_writer_kwargs(False)) as writer:
-            chunks = itertools.chain(reader.iter_batches(batch_size=_MERGE_ROW_GROUP), [None])
-            for batch in chunks:
-                if batch is not None:
-                    chunk = pa.Table.from_batches([batch]).cast(SCHEMA)
-                    chunk = chunk.filter(pc.invert(pc.is_in(chunk.column("code"), value_set=value_set)))
-                    if pending is not None and pending.num_rows:
-                        chunk = pa.concat_tables([pending, chunk])
-                    pending = chunk
-                while idx < new_codes.size:
-                    code = int(new_codes[idx])
-                    if pending is not None and pending.num_rows:
-                        codes = pending.column("code").to_numpy(zero_copy_only=False)
-                        k = int(np.searchsorted(codes, code, side="left"))
-                        if k > 0:
-                            writer.write_table(pending.slice(0, k))
-                            written += k
-                            pending = pending.slice(k)
-                            codes = codes[k:]
-                        if codes.size and int(codes[0]) <= code:
-                            break  # 现有文件里还有更小的代码，等下一块
-                    part = _new_rows(code)
-                    if part.num_rows:
-                        writer.write_table(part)
-                        written += part.num_rows
-                    idx += 1
-                if pending is not None and pending.num_rows and idx >= new_codes.size:
-                    writer.write_table(pending)
-                    written += pending.num_rows
-                    pending = None
+            rows = _write_groups(writer, _merge_group_streams(existing, batch_files))
+            if not rows:
+                writer.write_table(_empty_daily())
+        return _finalize_daily_tmp(tmp, rows)
     except Exception:
         _unlink_quiet(tmp)
         raise
-    finally:
-        reader.close()  # 释放对旧文件的句柄（Windows 上否则无法改名成 .bak）
-    return _finalize_daily_tmp(tmp, written)
 
 
 def _merge_batches(batch_files: list[Path]) -> tuple[int, float]:
-    """合并批次文件到 daily.parquet（§3.4 第 6 步）：全新库流式合并；已有库时把新行并入。"""
+    """合并批次文件到 daily.parquet（§3.4 第 6 步）：全新库直接流式写；已有库时与旧行流式归并。"""
     if not batch_files:
         raise DataSourceError("没有可合并的冷启动批次文件")
     if config.PATHS.daily_file.exists():
-        return _merge_into_existing(_batch_rows(batch_files))
+        return _merge_streams(config.PATHS.daily_file, batch_files)
     return _merge_coldstart(batch_files)
 
 
@@ -2566,9 +2663,10 @@ def cold_start(resume: bool = True, limit: int | None = None) -> dict:
     )
     warnings: list[str] = []
     retry_codes: list[int] = []
-    if todo:
-        retry_codes = _run_cold_start_batches(todo, start, end, meta, cal, state, warnings)
-        rows, size_mb, gbase_codes = _merge_cold_start(warnings)
+    if todo or _batch_files():
+        if todo:
+            retry_codes = _run_cold_start_batches(todo, start, end, meta, cal, state, warnings)
+        rows, size_mb, gbase_codes = _merge_cold_start(warnings)  # 有未合并的批次时也要把合并做完
         cs["done"], cs["retry"], cs["failed"] = True, [], list(cs.get("failed", []))
         save_state(state)
     else:
@@ -2589,6 +2687,360 @@ def cold_start(resume: bool = True, limit: int | None = None) -> dict:
     logger.info(
         "冷启动完成：%d 行，%.2fMB，retry %d 只，failed %d 只，重新登录 %d 次，耗时 %.1f 秒",
         report["rows"], report["file_mb"], len(report["retry"]), len(report["failed"]), report["relogins"], report["seconds"],
+    )
+    return report
+
+
+# ---------------------------------------------------------------------------
+# 每日增量更新（§3.5；T07）
+# ---------------------------------------------------------------------------
+
+_PENDING_VERIFY_MAX: int = 50  # §3.5 第 7 步：每次最多校验 50 只
+_PENDING_VERIFY_BARS: int = 30  # §3.3：重拉该股最近 30 根 K 线校正
+_PENDING_VERIFY_DAYS: int = 90  # 重拉时的自然日回看（≈ 60 个交易日，足以覆盖 30 根）
+
+
+def _active_codes(meta: pd.DataFrame | None, start: int, end: int) -> list[int]:
+    """窗口内可能有交易的代码：优先用 meta（§3.1），没有 meta 时退回库中已有的代码。"""
+    if meta is not None and len(meta):
+        return _cold_start_codes(meta, int(start), int(end), None)
+    table = read_daily(columns=["code"])
+    return sorted(np.unique(table.column("code").to_numpy(zero_copy_only=False)).astype(int).tolist())
+
+
+def _today_rows(today: int, source: str, warnings: list[str]) -> pd.DataFrame:
+    """§3.5 第 2 步：获取今天的数据。``em`` = 东财快照；``bs`` = BaoStock 逐只补跑。"""
+    if source == "em":
+        return fetch_snapshot_em(today)
+    if source != "bs":
+        raise ValueError(f"未知数据源：{source!r}（只支持 em / bs）")
+    codes = _active_codes(_load_meta(), today, today)
+    with bs_session():
+        frame = fetch_bars_baostock(codes, int(today), int(today))
+    if len(frame) == 0:
+        raise DataIntegrityError(f"BaoStock 补跑没有返回 {today} 的任何数据")
+    warnings.append("数据源：BaoStock 补跑")
+    logger.info("BaoStock 补跑完成（%d）：%d 只", today, len(frame))
+    return frame
+
+
+def _market_gap_rows(last: pd.DataFrame, prev: int, meta, cal: Calendar, warnings: list[str]) -> pa.Table:
+    """§3.5 第 3 步：库中最大日期 < 上一交易日 → 用 BaoStock 回补 ``[最大日期+1, 上一交易日]``。"""
+    max_date = int(last["date"].max()) if len(last) else 0
+    if max_date == 0 or max_date >= int(prev):
+        return _empty_daily()
+    try:
+        start = cal.next_open(max_date)
+    except DataSourceError:
+        start = _shift_days(max_date, 1)
+    codes = _active_codes(meta, start, prev)
+    with bs_session():
+        frame = fetch_bars_baostock(codes, start, int(prev))
+    if len(frame) == 0:
+        warnings.append(f"全市场缺口 {start}–{prev} 未回补到数据")
+        return _empty_daily()
+    table = normalize_bars(frame)
+    message = f"全市场缺口回补 {start}–{prev}：{table.num_rows} 行、{frame['code'].nunique()} 只"
+    warnings.append(message)
+    logger.warning(message)
+    return table
+
+
+def _single_gap_rows(last: pd.DataFrame, raw_rows: pd.DataFrame, prev: int, warnings: list[str]) -> pa.Table:
+    """§3.5 第 4 步：今天有成交但库中最后日期 < 上一交易日的股票 → 用 BaoStock 回补单只缺口。
+
+    只返回停牌记录（过滤后为空）说明是正常停牌，不写入；新上市（库中没有记录）的股票不补。
+    """
+    if len(last) == 0 or len(raw_rows) == 0:
+        return _empty_daily()
+    last_map = {int(code): int(day) for code, day in zip(last["code"], last["date"])}
+    gaps = [
+        int(code)
+        for code in sorted({int(c) for c in raw_rows["code"].tolist()})
+        if int(code) in last_map and last_map[int(code)] < int(prev)
+    ]
+    tables: list[pa.Table] = []
+    with bs_session():
+        for code in gaps:
+            start = _shift_days(last_map[code], 1)
+            frame = fetch_bars_baostock([code], start, int(prev))
+            if len(frame) == 0:
+                continue  # 正常停牌
+            tables.append(normalize_bars(frame))
+    if tables:
+        message = f"单只缺口回补 {len(tables)} 只：{gaps}"
+        warnings.append(message)
+        logger.info("单只缺口回补 %d 只：%s", len(tables), gaps[:20])
+    return _concat_daily_tables(tables)
+
+
+def _detect_ex_events(last: pd.DataFrame, raw_rows: pd.DataFrame) -> tuple[list[tuple[int, float]], list[int]]:
+    """§3.5 第 5 步：库中最后收盘价与今日 ``preclose`` 相差 ≥ 1 分 → 除权事件；r 越界 → pending_verify。"""
+    if len(last) == 0 or len(raw_rows) == 0 or "preclose" not in raw_rows.columns:
+        return [], []
+    snap = pd.DataFrame(
+        {
+            "code": pd.to_numeric(raw_rows["code"], errors="coerce").to_numpy(np.int64),
+            "preclose": pd.to_numeric(raw_rows["preclose"], errors="coerce").to_numpy(np.float64),
+        }
+    )
+    merged = snap.merge(last.loc[:, ["code", "close"]], on="code", how="inner")
+    merged_codes = pd.to_numeric(merged["code"], errors="coerce").to_numpy(np.int64)
+    pre_c = _to_cents(merged["preclose"].to_numpy(np.float64))
+    last_c = pd.to_numeric(merged["close"], errors="coerce").to_numpy(np.int64)
+    changed = (pre_c > 0) & (np.abs(pre_c - last_c) >= 1)
+    events: list[tuple[int, float]] = []
+    pending: list[int] = []
+    for code, pre, close in zip(merged_codes[changed], pre_c[changed], last_c[changed]):
+        ratio = float(close) / float(pre)
+        events.append((int(code), round(ratio, 6)))
+        if not (G_ANOMALY_MIN <= ratio <= G_ANOMALY_MAX):
+            pending.append(int(code))
+    if events:
+        logger.info("今日除权事件 %d 只（比例越界 %d 只）", len(events), len(pending))
+    return events, pending
+
+
+def _verify_pending(codes: list[int], today: int, warnings: list[str]) -> tuple[list[pa.Table], list[int]]:
+    """§3.5 第 7 步：用 BaoStock 重拉最近 30 根 K 线校正 ``pending_verify`` 中的股票（最多 50 只）。
+
+    返回 ``(需要并入库的表, 仍需保留在 pending_verify 的代码)``；取数失败或没有数据的代码保留下来。
+    """
+    selected = [int(code) for code in codes][: min(len(codes), _PENDING_VERIFY_MAX)]
+    still = [int(code) for code in codes][len(selected) :]
+    tables: list[pa.Table] = []
+    if not selected:
+        return tables, still
+    start = _shift_days(int(today), -_PENDING_VERIFY_DAYS)
+    with bs_session():
+        for code in selected:
+            try:
+                frame = fetch_bars_baostock([code], start, int(today))
+            except DataSourceError as exc:
+                warnings.append(f"pending_verify 校验失败（{code:06d}）：{_short_error(exc)}")
+                still.append(code)
+                continue
+            if len(frame) == 0:
+                warnings.append(f"pending_verify 校验无数据（{code:06d}）")
+                still.append(code)
+                continue
+            tables.append(normalize_bars(frame.sort_values("date").tail(_PENDING_VERIFY_BARS)))
+    if tables:
+        logger.info("pending_verify 已用 BaoStock 重拉校正 %d 只，仍保留 %d 只", len(tables), len(still))
+    return tables, still
+
+
+def _merge_new_rows(tables: list[pa.Table]) -> int:
+    """把若干新行（SCHEMA 表，新数据优先）按主键流式并入 daily.parquet；返回写入的主键数。"""
+    tables = [table.cast(SCHEMA) for table in tables if table.num_rows]
+    if not tables:
+        return 0
+    merged = upsert(_empty_daily(), _sort_daily(pa.concat_tables(tables)))
+    path = config.PATHS.daily_file
+    if not path.exists():
+        write_daily(merged)
+        return int(merged.num_rows)
+    tmp = config.PATHS.data_dir / "update_new.parquet"
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        pq.write_table(merged, tmp, **_WRITE_PARAMS)
+        _merge_streams(path, [tmp])
+    finally:
+        _unlink_quiet(tmp)
+    _release_arrow_memory()
+    return int(merged.num_rows)
+
+
+def _prune_account(
+    new_base: dict[int, float], base_map: dict[int, float], code: int,
+    dates: np.ndarray, close_c: np.ndarray, pre_c: np.ndarray, min_date: int,
+) -> tuple[int, int]:
+    """单只股票：返回 ``(行数, 保留行数)``，并把删除后第一根 K 线处的 G 写入 ``new_base``（§3.3 锚点）。"""
+    g = compute_g(
+        np.full(dates.size, int(code), dtype=np.int64),
+        close_c.astype(np.float64),
+        pre_c.astype(np.float64),
+        base_map.get(int(code), 1.0),
+    )
+    keep = dates >= int(min_date)
+    if keep.any():
+        new_base[int(code)] = float(g[int(np.argmax(keep))])
+    return int(dates.size), int(keep.sum())
+
+
+def _prune_scan(min_date: int, base_map: dict[int, float]) -> tuple[dict[int, float], int, int]:
+    """按行组分块扫描全库并计算删除后的 g_base（内存有界）；返回 ``(新 g_base, 总行数, 保留行数)``。"""
+    new_base: dict[int, float] = {}
+    total = kept = 0
+    carry: dict[str, np.ndarray] | None = None
+    columns = ("code", "date", "close", "preclose")
+    chunks = itertools.chain(
+        _iter_file_batches(config.PATHS.daily_file, list(columns)), [None]
+    )
+    for table in chunks:
+        parts = [carry] if carry is not None else []
+        carry = None
+        if table is not None:
+            parts.append({name: table.column(name).to_numpy(zero_copy_only=False) for name in columns})
+        if not parts:
+            continue
+        block = {
+            name: np.concatenate([part[name] for part in parts]) if len(parts) > 1 else parts[0][name]
+            for name in columns
+        }
+        starts, ends = _code_runs(np.asarray(block["code"]))
+        complete = len(starts) - 1 if table is not None else len(starts)  # 最后一只可能被截断，留到下一块
+        for index in range(complete):
+            start, end = int(starts[index]), int(ends[index])
+            rows, kept_rows = _prune_account(
+                new_base, base_map, int(block["code"][start]),
+                block["date"][start:end], block["close"][start:end], block["preclose"][start:end], min_date,
+            )
+            total += rows
+            kept += kept_rows
+        if table is not None and complete < len(starts):
+            tail = int(starts[complete])
+            carry = {name: block[name][tail:] for name in columns}
+    return new_base, total, kept
+
+
+def _prune_daily(min_date: int) -> tuple[int, int]:
+    """§3.5 第 6 步：删除 ``date < min_date`` 的行；删除前先更新 g_base（§3.3），保证剩余行的 G 不变。
+
+    扫描与过滤都按行组分块流式进行（不在内存里保留整表），返回 ``(删除行数, 剩余行数)``。
+    """
+    path = config.PATHS.daily_file
+    if not path.exists():
+        return 0, 0
+    oldest = _oldest_date(path)
+    if oldest is not None and oldest >= int(min_date):
+        return 0, int(pq.ParquetFile(path).metadata.num_rows)
+    gbase_existing = read_gbase()
+    base_map = {int(c): float(g) for c, g in zip(gbase_existing["code"], gbase_existing["g_base"])}
+    new_base, total, kept = _prune_scan(int(min_date), base_map)
+    if kept == total:
+        return 0, total
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with pq.ParquetWriter(tmp, SCHEMA, **_writer_kwargs(False)) as writer:
+            for table in _iter_file_batches(path):
+                filtered = table.filter(pc.greater_equal(table.column("date"), pa.scalar(int(min_date), pa.int32())))
+                if filtered.num_rows:
+                    writer.write_table(filtered)
+    except Exception:
+        _unlink_quiet(tmp)
+        raise
+    gbase = pd.DataFrame(
+        {"code": pd.Series(list(new_base.keys()), dtype="int32"), "g_base": pd.Series(list(new_base.values()), dtype="float64")}
+    )
+    write_gbase(gbase)  # 删除前先更新 g_base；剩余行的 G = g_base × 后续比率，与删除前逐位一致
+    _finalize_daily_tmp(tmp, kept)
+    _release_arrow_memory()
+    logger.info("删除过期数据（date < %d）：删除 %d 行，剩余 %d 行，g_base 更新 %d 只", min_date, total - kept, kept, len(gbase))
+    return total - kept, kept
+
+
+def _already_updated(today: int, state: dict) -> UpdateReport:
+    """同一天重复运行时的幂等返回（§3.5 第 1 步）。"""
+    try:
+        n = read_daily(columns=["code"], date_from=today, date_to=today).num_rows
+    except DataSourceError:
+        n = 0
+    logger.info("今日（%d）已更新，跳过：%d 只", today, n)
+    return UpdateReport(
+        date=int(today),
+        source=str(state.get("last_source", "")),
+        rows_added=0,
+        n_stocks=int(n),
+        warnings=[f"{today} 已更新，跳过（如需重跑请加 --force）"],
+    )
+
+
+def _last_rows_with_gaps(last: pd.DataFrame, *tables: pa.Table) -> pd.DataFrame:
+    """把回补的缺口行并入 ``last_rows`` 的结果（同一代码取日期更大的那一行）。
+
+    用于回补之后再检测除权：否则刚补上的缺口日会被当成“最后收盘价”之前的状态而误报除权。
+    """
+    frames = [last] if len(last) else []
+    for table in tables:
+        if table.num_rows == 0:
+            continue
+        codes = table.column("code").to_numpy(zero_copy_only=False)
+        dates = table.column("date").to_numpy(zero_copy_only=False)
+        picked = table.take(pa.array(_last_per_code(codes, dates), type=pa.int64())).to_pandas()
+        frames.append(picked.loc[:, ["code", "date", "close", "volume"]])
+    if not frames:
+        return last
+    merged = pd.concat(frames, ignore_index=True)
+    merged = merged.sort_values(["code", "date"], kind="stable").drop_duplicates("code", keep="last")
+    return merged.reset_index(drop=True)
+
+
+def _table_codes(table: pa.Table) -> list[int]:
+    """表里出现的代码（升序去重）；空表返回空列表。"""
+    if table.num_rows == 0:
+        return []
+    return sorted(int(c) for c in np.unique(table.column("code").to_numpy(zero_copy_only=False)))
+
+
+def _retention_start(cal: Calendar, today: int) -> int | None:
+    """§3.5 第 6 步的保留起点：倒数第 RETENTION_BARS 个交易日；日历不足时返回 None（不删除）。"""
+    try:
+        return cal.nth_back(today, int(config.STRATEGY.RETENTION_BARS) - 1)
+    except DataSourceError:
+        logger.warning("交易日历不足 %d 个交易日，跳过删除过期数据", config.STRATEGY.RETENTION_BARS)
+        return None
+
+
+def daily_update(today: int, source: str = "em", force: bool = False) -> UpdateReport:
+    """每日增量更新（§3.5；T07）。
+
+    - ``last_update_date == today`` 且没有 ``force`` → 幂等返回（不重复写入）；
+    - ``source="em"`` 用东财快照并做完整校验（失败抛 ``DataIntegrityError``，不写库）；
+      ``source="bs"`` 用 BaoStock 逐只补跑（18:15 catchup 用）；
+    - 全市场缺口 ``[最大日期+1, 上一交易日]`` 与单只缺口（复牌/漏数据）用 BaoStock 回补；
+    - 除权检测 → ``ex_events``；比例越界进 ``pending_verify``，随后用 BaoStock 重拉校正（≤50 只）；
+    - 写入后删除 ``date < 倒数第 RETENTION_BARS 个交易日`` 的数据（删除前更新 g_base）。
+    """
+    today = int(today)
+    state = load_state()
+    if state.get("last_update_date") == today and not force:
+        return _already_updated(today, state)
+    cal = get_calendar()
+    meta = _load_meta()
+    prev = cal.prev_open(today)
+    warnings: list[str] = []
+    raw_rows = _today_rows(today, source, warnings)
+    last = last_rows(before=today)
+    if source == "em":
+        warnings.extend(validate_snapshot(raw_rows, last))
+    new_today = normalize_bars(raw_rows.drop(columns=["name"], errors="ignore"))
+    gap = _market_gap_rows(last, prev, meta, cal, warnings)
+    refill = _single_gap_rows(last, raw_rows, prev, warnings)
+    events, pending_new = _detect_ex_events(_last_rows_with_gaps(last, gap, refill), raw_rows)
+    pending_in = list(dict.fromkeys([int(c) for c in state.get("pending_verify", [])] + pending_new))
+    verify_tables, still_pending = _verify_pending(pending_in, today, warnings)
+    written = _merge_new_rows([new_today, gap, refill, *verify_tables])
+    min_keep = _retention_start(cal, today)
+    if min_keep is not None:
+        _prune_daily(min_keep)
+    state["last_update_date"] = today
+    state["last_source"] = source
+    state["pending_verify"] = still_pending
+    save_state(state)
+    report = UpdateReport(
+        date=today,
+        source=source,
+        rows_added=int(new_today.num_rows),
+        n_stocks=int(raw_rows["code"].nunique()),
+        ex_events=events,
+        resumed=_table_codes(refill),
+        repaired=_table_codes(gap),
+        warnings=warnings,
+    )
+    logger.info(
+        "每日更新完成（%d，数据源 %s）：写入 %d 行键、今日 %d 只，除权 %d 只、复牌回补 %d 只、缺口回补 %d 只、待校验 %d 只",
+        today, source, written, report.n_stocks, len(events), len(report.resumed), len(report.repaired), len(still_pending),
     )
     return report
 

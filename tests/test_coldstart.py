@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import config
@@ -607,6 +608,62 @@ def test_merge_coldstart_prefers_later_duplicate_batch(env):
     assert rows == len(merged) == len(first) and size_mb > 0
     assert merged["close"].tolist() == later.column("close").to_pylist()  # 新数据优先
     assert merged[["code", "date"]].duplicated().sum() == 0
+
+
+def test_merge_streams_prefers_new_rows_over_existing_code(env):
+    """已有 daily 里同一代码的旧行被新批次覆盖，新代码追加；输出按 (code, date) 升序、主键唯一。"""
+    old = dm.normalize_bars(dm._bs_bars_frame(as_frame(make_rows(600006, DAYS[:9])), 600006))
+    dm.write_daily(old)
+    newer = dm.normalize_bars(
+        dm._bs_bars_frame(as_frame(make_rows(600006, DAYS[:9], start_price_c=3000)), 600006)
+    )
+    extra = dm.normalize_bars(dm._bs_bars_frame(as_frame(make_rows(600008, DAYS[:5])), 600008))
+    dm._write_batch(0, newer)
+    dm._write_batch(1, extra)
+
+    rows, _ = dm._merge_batches(dm._batch_files())
+
+    merged = daily_table()
+    assert rows == len(merged) == 14
+    assert merged["code"].tolist() == [600006] * 9 + [600008] * 5
+    assert merged.loc[merged["code"] == 600006, "close"].tolist() == newer.column("close").to_pylist()
+    assert merged.loc[merged["code"] == 600006, "close"].tolist() != old.column("close").to_pylist()
+    assert merged[["code", "date"]].duplicated().sum() == 0
+
+
+def test_cold_start_finishes_merge_when_only_batch_files_remain(env, monkeypatch):
+    """批次已写完、codes_done 也更新了，但在合并前崩溃 → 再次运行不发请求，直接完成合并与收尾。"""
+    state = dm.load_state()
+    state["cold_start"]["codes_done"] = list(CODES)
+    dm.save_state(state)
+    for idx, code in enumerate(CODES[:2]):
+        dm._write_batch(
+            idx, dm.normalize_bars(dm._bs_bars_frame(as_frame(make_rows(code, DAYS)), code))
+        )
+    source = use_source(monkeypatch, default_rows())
+
+    report = dm.cold_start()
+
+    assert source.calls == []  # 没有要拉的代码
+    assert report["codes_processed"] == 0 and report["codes_done"] == 5
+    assert report["rows"] == 2 * len(DAYS)
+    assert len(daily_table()) == 2 * len(DAYS)
+    assert not dm._batch_dir().exists()
+    assert dm.load_state()["cold_start"]["done"] is True
+    assert dm.read_gbase()["code"].tolist() == CODES[:2]
+
+
+def test_merge_rewrites_with_delta_when_over_limit(env, monkeypatch):
+    """合并后的 tmp 超过 MAX_FILE_MB 时改用 DELTA_BINARY_PACKED 重写，行数不变。"""
+    monkeypatch.setattr(config, "STRATEGY", dataclasses.replace(config.STRATEGY, MAX_FILE_MB=1e-6))
+    dm._write_batch(0, dm.normalize_bars(dm._bs_bars_frame(as_frame(make_rows(600000, DAYS)), 600000)))
+
+    rows, _ = dm._merge_batches(dm._batch_files())
+
+    meta = pq.ParquetFile(config.PATHS.daily_file).metadata
+    assert "DELTA_BINARY_PACKED" in set(meta.row_group(0).column(2).encodings)
+    assert rows == len(DAYS) and dm.read_daily().num_rows == len(DAYS)
+    assert not config.PATHS.daily_file.with_name("daily.parquet.tmp").exists()
 
 
 # ---------------------------------------------------------------------------
