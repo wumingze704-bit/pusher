@@ -160,19 +160,20 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 
 ## T09 A 股规则工具与向量化特征
 
+- **状态**：✅ 已完成（2026-12-24）· 交付说明见 `reports/T09_delivery.md` · `tests/test_vcp_rules.py` 21 passed、`tests/test_vcp_features.py` 10 passed + 1 perf（3,400 × 1,250：7.54 秒 / RSS 增量 142.0MB）
 - **依赖**：T01（测试用合成 Panel，不依赖真实数据）
 - **输入**：DESIGN_SPEC §4.0–4.3
 - **输出**（`vcp_engine.py`）：`limit_up_cents / limit_down_cents / floor_tick / ceil_tick / trade_cost`、`rolling_sum / rolling_max / rolling_min`（按 N1 实现）、`Features`、`compute_features`、`prefilter`
   - 同时提供 `tests/helpers.py: make_panel(...)`，可以由简单价格序列构造 Panel，并可以构造"截断"和"投毒"版本，供 T09–T14 共用
 - **验收**：
-  - [ ] 涨跌停价表驱动测试：10.05→11.06、9.99→10.99、1.01→1.11、跌停 10.05→9.05
-  - [ ] 费用：买入 3,000 元的佣金为 5 元；买入 30,000 元的佣金为 5.40 元（万1.8）；20230825 卖出 10,000 元的印花税为 10 元，20230828 为 5 元；20220428 和 20220429 的过户费不同
-  - [ ] `roundtrip_cost`：2024 年以 15 元买入、15 元卖出 100 股，往返费用为 10.78 元
-  - [ ] `rolling_sum` 与朴素循环结果一致；同一个窗口在长度不同的数组上计算，结果**逐位相等**
-  - [ ] **R6**：随机 50 个 (股票, t)，完整面板与截断面板的全部特征和 prefilter **完全相等**
-  - [ ] **R9**：把 D 日之后的数据替换为随机值，D 日及之前的全部特征和 prefilter 完全相等
-  - [ ] RS 百分位只在 t 日的合格股票中排名；ST 股票不参与；并列时取平均名次
-  - [ ] 3,400 × 1,250 合成面板（float32）：`compute_features` 耗时 < 20 秒，内存增量 < 200MB
+  - [x] 涨跌停价表驱动测试：10.05→11.06、9.99→10.99、1.01→1.11、跌停 10.05→9.05（`test_limit_price_table`）
+  - [x] 费用：买入 3,000 元的佣金为 5 元；买入 30,000 元的佣金为 5.40 元（万1.8）；20230825 卖出 10,000 元的印花税为 10 元，20230828 为 5 元；20220428 和 20220429 的过户费不同（`test_commission_minimum_and_rate`、`test_stamp_duty_schedule_boundary`、`test_transfer_fee_schedule_boundary`）
+  - [x] `roundtrip_cost`：2024 年以 15 元买入、15 元卖出 100 股，往返费用为 10.78 元（`test_roundtrip_cost_2024_one_lot_at_15`）
+  - [x] `rolling_sum` 与朴素循环结果一致；同一个窗口在长度不同的数组上计算，结果**逐位相等**（`test_rolling_sum_matches_naive_loop`、`test_rolling_sum_bitwise_equal_across_lengths`）
+  - [x] **R6**：随机 50 个 (股票, t)，完整面板与截断面板的全部特征和 prefilter **完全相等**（`test_r6_truncation_invariance_50_cells`）
+  - [x] **R9**：把 D 日之后的数据替换为随机值，D 日及之前的全部特征和 prefilter 完全相等（`test_r9_poison_after_d_keeps_prefix`）
+  - [x] RS 百分位只在 t 日的合格股票中排名；ST 股票不参与；并列时取平均名次（`test_rs_percentile_ranks_only_eligible_ties_average`）
+  - [x] 3,400 × 1,250 合成面板（float32）：`compute_features` 耗时 < 20 秒，内存增量 < 200MB（`test_perf_compute_features_market_panel`：7.54 秒 / 142.0MB）
 
 ## T10 ZigZag 与 VCP 判定
 
