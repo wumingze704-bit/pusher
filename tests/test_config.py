@@ -135,6 +135,7 @@ SPEC_RUNTIME_DEFAULTS: dict[str, object] = {
     "TZ": "Asia/Shanghai",
     "CAPITAL": 20000.0,
     "RUN_NOT_BEFORE": "15:30",
+    "BS_DATA_READY_AFTER": "17:30",
     "HTTP_TIMEOUT": (5.0, 20.0),
     "RETRIES": 3,
     "BS_TIMEOUT": 30.0,
@@ -337,6 +338,7 @@ def test_validate_rejects_invalid_params(
         ("HTTP_TIMEOUT", (5.0,)),
         ("RUN_NOT_BEFORE", "25:00"),
         ("RUN_NOT_BEFORE", "9:30"),
+        ("BS_DATA_READY_AFTER", "7:30"),
         ("TZ", ""),
     ],
 )

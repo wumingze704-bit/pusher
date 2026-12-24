@@ -34,6 +34,7 @@ RISK_PCT_HARD_CAP: float = 0.025
 # 运行参数（§9「运行」分组）。四个参数 dataclass 分别只覆盖
 # 策略 / 风控 / 回测，运行参数没有归属的 dataclass，因此放在模块级。
 RUN_NOT_BEFORE: str = "15:30"  # 北京时间早于该时刻不跑主任务，防止用到盘中数据
+BS_DATA_READY_AFTER: str = "17:30"  # §2.3：BaoStock 当日日线在北京时间该时刻之后才可用
 HTTP_TIMEOUT: tuple[float, float] = (5.0, 20.0)  # (连接超时, 读取超时) 秒
 RETRIES: int = 3  # HTTP 重试次数
 BS_TIMEOUT: float = 30.0  # BaoStock socket 超时（秒）
@@ -553,6 +554,10 @@ def _validate_runtime() -> None:
     _require(
         bool(_HHMM_RE.match(str(RUN_NOT_BEFORE))),
         f"RUN_NOT_BEFORE 必须是 HH:MM（当前 {RUN_NOT_BEFORE!r}）",
+    )
+    _require(
+        bool(_HHMM_RE.match(str(BS_DATA_READY_AFTER))),
+        f"BS_DATA_READY_AFTER 必须是 HH:MM（当前 {BS_DATA_READY_AFTER!r}）",
     )
     _require(
         isinstance(HTTP_TIMEOUT, (tuple, list))

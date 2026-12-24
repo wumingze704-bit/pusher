@@ -1,9 +1,9 @@
-"""数据层：交易日历、BaoStock 会话、股票元数据、Parquet 存储、复权面板与每日快照。
+"""数据层：交易日历、BaoStock 会话、股票元数据、Parquet 存储、复权面板、每日快照与冷启动。
 
-对应 DESIGN_SPEC §2.3、§2.4、§3.1–§3.3、§3.5、§3.7、§3.8；本文件覆盖 T02（会话与
-元数据）、T03（Parquet 存储层）、T04（复权推导与 ``load_panel``）与 T06（每日快照
-获取与校验），并按 §8 的契约先定义 ``Panel`` / ``UpdateReport``，供后续任务
-（T05、T07、T08）直接使用。
+对应 DESIGN_SPEC §2.3、§2.4、§3.1–§3.6、§3.7、§3.8；本文件覆盖 T02（会话与
+元数据）、T03（Parquet 存储层）、T04（复权推导与 ``load_panel``）、T05（冷启动建库与
+首次数据核对）与 T06（每日快照获取与校验），并按 §8 的契约先定义 ``Panel`` /
+``UpdateReport``，供后续任务（T07、T08）直接使用。
 
 约定：
 - 所有 BaoStock 调用都必须经过 ``bs_query()``，禁止直接调用 baostock 的查询函数。
@@ -13,8 +13,11 @@
 
 from __future__ import annotations
 
+import itertools
+import json
 import logging
 import os
+import shutil
 import socket
 import threading
 import time
@@ -1545,4 +1548,1048 @@ def validate_snapshot(snap: pd.DataFrame, last_rows: pd.DataFrame | None) -> lis
     _check_snapshot_stale(snap, last_rows)
     _drop_irrational_rows(snap, today, warnings)
     return warnings
+
+
+# ---------------------------------------------------------------------------
+# 冷启动建库、批次合并与首次数据核对（§2.4、§3.4、§3.6；T05）
+# ---------------------------------------------------------------------------
+
+BS_DAILY_FIELDS: str = "date,code,open,high,low,close,preclose,volume,amount,tradestatus,isST"
+_BS_ADJUST_NONE: str = "3"  # 不复权（入库用）
+_BS_ADJUST_FRONT: str = "2"  # 前复权（只用于复权校验）
+_BS_RETURNS_SUSPEND_ROWS: bool = True  # 实测：BaoStock 停牌日返回 tradestatus=0 的行（§3.4）
+_BARS_MAX_ATTEMPTS: int = 3  # §3.4：完整性检查不一致时重新请求，最多 3 次
+_BATCH_PREFIX: str = "batch_"  # §3.2：data/coldstart/batch_XXXX.parquet
+_MERGE_ROW_GROUP: int = 262144  # 与 _WRITE_PARAMS 的 row_group_size 一致
+_MERGE_CACHE_FILES: int = 4  # 合并时缓存的批次文件数（每批 200 只 × 1,250 行 ≈ 11MB）
+_CROSSCHECK_MAX_RATIO: float = 0.001  # §3.6：不一致行占比 > 0.1% 时告警
+_CROSSCHECK_VOL_TOL: int = 100  # §3.6：volume 差 ≤ 1 手（100 股）视为一致
+_CROSSCHECK_INTERVAL: float = 0.5  # §2.3：跨源核对请求间隔 ≥ 0.5 秒
+_ADJUST_CHECK_CODES: tuple[int, ...] = (600519, 1, 600036)  # 验收指定的复权校验样本
+_ADJUST_MAX_REL_ERR: float = 0.002  # §3.3：与 BaoStock adjustflag=2 的相对误差 ≤ 0.2%
+_BAR_STANDARD_COLUMNS: tuple[str, ...] = (
+    "code",
+    "date",
+    "open",
+    "high",
+    "low",
+    "close",
+    "preclose",
+    "volume",
+    "amount",
+    "is_st",
+)
+
+# §3.2 的 state.json 结构；T07 / T08 / T17 在此基础上读写各自字段
+_STATE_DEFAULTS: dict = {
+    "last_update_date": 0,
+    "last_push_date": 0,
+    "last_push_digest": "",
+    "last_source": "",
+    "cold_start": {"done": False, "codes_done": [], "retry": [], "failed": []},
+    "pending_verify": [],
+    "last_reconcile_date": 0,
+    "last_crosscheck_month": "",
+}
+
+
+def _now_hhmm() -> str:
+    """北京时间的 HH:MM（单独封装，测试可替换）。"""
+    return datetime.now(ZoneInfo(config.TZ)).strftime("%H:%M")
+
+
+def _state_template() -> dict:
+    """state.json 的初始结构（深拷贝，避免调用方改到模板）。"""
+    return json.loads(json.dumps(_STATE_DEFAULTS))
+
+
+def load_state() -> dict:
+    """读取 state.json；缺失或损坏时返回初始结构（损坏时记录警告），缺失的键用默认值补齐。"""
+    state = _state_template()
+    path = config.PATHS.state_file
+    if not path.exists():
+        return state
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("state.json 顶层不是对象")
+    except Exception as exc:  # noqa: BLE001 - 损坏按初始状态处理
+        logger.warning("读取 state.json 失败，按初始状态处理：%s", _short_error(exc))
+        return state
+    for key, value in raw.items():
+        if key == "cold_start" and isinstance(value, dict):
+            state["cold_start"].update({k: value[k] for k in state["cold_start"] if k in value})
+        elif key in state:
+            state[key] = value
+    return state
+
+
+def save_state(state: dict) -> Path:
+    """原子写入 state.json（先写 ``.tmp``，再 ``os.replace``）。"""
+    path = config.PATHS.state_file
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def _cold_start_window(cal: Calendar) -> tuple[int, int]:
+    """§3.4 第 2 步：start = 倒数第 RETENTION_BARS 个交易日；end = 上一个交易日（17:30 之后可以是今天）。"""
+    today = _today()
+    if cal.is_open(today) and _now_hhmm() >= str(config.BS_DATA_READY_AFTER):
+        end = today
+    else:
+        end = cal.prev_open(today)
+    try:
+        start = cal.nth_back(end, int(config.STRATEGY.RETENTION_BARS) - 1)
+    except DataSourceError:
+        start = int(cal.dates[0])
+        logger.warning("交易日历不足 %d 个交易日，冷启动起点改用日历首日 %d", config.STRATEGY.RETENTION_BARS, start)
+    return int(start), int(end)
+
+
+def _cold_start_codes(meta: pd.DataFrame, start: int, end: int, limit: int | None = None) -> list[int]:
+    """§3.1 / §3.4 第 1 步：主板 + 上市日 ≤ end + 退市日落在保留窗口内（含未退市），按代码升序。"""
+    codes = pd.to_numeric(meta["code"], errors="coerce").to_numpy(np.int64)
+    ipo = pd.to_numeric(meta["ipo_date"], errors="coerce").fillna(0).to_numpy(np.int64)
+    out = pd.to_numeric(meta["out_date"], errors="coerce").fillna(0).to_numpy(np.int64)
+    keep = np.fromiter((is_main_board(int(c)) for c in codes), dtype=bool, count=codes.size)
+    keep &= (ipo <= 0) | (ipo <= int(end))
+    keep &= (out <= 0) | (out >= int(start))
+    picked = sorted(int(c) for c in codes[keep])
+    if limit is not None:
+        picked = picked[: max(int(limit), 0)]
+    return picked
+
+
+def _meta_int(value: object) -> int:
+    """把 meta 中的日期字段转成 int；缺失/非数值返回 0。"""
+    num = pd.to_numeric(value, errors="coerce")
+    try:
+        if num is None or pd.isna(num):
+            return 0
+    except (TypeError, ValueError):
+        return 0
+    return max(int(num), 0)
+
+
+def _meta_dates(meta: pd.DataFrame | None, code: int) -> tuple[int, int]:
+    """从 meta 表取 ``(ipo_date, out_date)``（按 code 升序，二分查找）；不存在返回 (0, 0)。"""
+    if meta is None or len(meta) == 0:
+        return 0, 0
+    codes = pd.to_numeric(meta["code"], errors="coerce").to_numpy(np.int64)
+    idx = int(np.searchsorted(codes, int(code)))
+    if codes.size > 1 and np.any(codes[1:] < codes[:-1]):  # meta 未排序时退化为线性查找
+        hits = np.flatnonzero(codes == int(code))
+        idx = int(hits[0]) if hits.size else codes.size
+    if idx >= codes.size or int(codes[idx]) != int(code):
+        return 0, 0
+    return _meta_int(meta["ipo_date"].iloc[idx]), _meta_int(meta["out_date"].iloc[idx])
+
+
+def _open_range(cal: Calendar, lo: int, hi: int) -> tuple[int, int, int]:
+    """交易日历上 ``[lo, hi]`` 区间：返回 ``(首个交易日, 末个交易日, 交易日数)``；没有交易日时全 0。"""
+    if hi < lo:
+        return 0, 0, 0
+    opens = np.asarray(cal.dates, dtype=np.int64)
+    i0 = int(np.searchsorted(opens, lo, side="left"))
+    i1 = int(np.searchsorted(opens, hi, side="right"))
+    if i1 <= i0:
+        return 0, 0, 0
+    return int(opens[i0]), int(opens[i1 - 1]), i1 - i0
+
+
+def _expected_ranges(
+    code: int, start: int, end: int, meta: pd.DataFrame | None, cal: Calendar
+) -> list[tuple[int, int, int]]:
+    """§3.4 的可接受期望区间（1–2 个），每个为 ``(首个交易日, 末个交易日, 交易日数)``。
+
+    区间 = ``[max(start, ipo_date), min(end, 退市前最后一个交易日)]``。实测退市股的最后一行
+    有两种情况（见 reports/T05_delivery.md）：2026 年的停牌在 ``out_date`` 前一个交易日；
+    2022 年 的在 ``out_date`` 当天还有一行 ``tradestatus=0`` 的占位行。两者都接受。
+    """
+    ipo, out = _meta_dates(meta, int(code))
+    lo = max(int(start), ipo) if ipo > 0 else int(start)
+    hi = int(end)
+    if out > 0:
+        try:
+            hi = min(hi, cal.prev_open(int(out)))
+        except DataSourceError:
+            hi = min(hi, int(out) - 1)
+    ranges = [_open_range(cal, lo, hi)]
+    if out > 0 and int(out) <= int(end) and cal.is_open(int(out)):
+        ranges.append(_open_range(cal, lo, int(out)))  # out_date 当天的占位行
+    return [item for item in ranges if item[2] > 0]
+
+
+def _expected_window(code: int, start: int, end: int, meta: pd.DataFrame | None, cal: Calendar) -> tuple[int, int, int]:
+    """§3.4 的期望区间（严格口径，不含 out_date 当天的占位行）；没有交易日时返回 ``(0, 0, 0)``。"""
+    ranges = _expected_ranges(code, start, end, meta, cal)
+    return ranges[0] if ranges else (0, 0, 0)
+
+
+def _raw_dates(raw: pd.DataFrame | None) -> np.ndarray:
+    """原始字符串日线的日期列 → int32 升序数组（缺失或无法解析时返回空数组）。"""
+    if raw is None or len(raw) == 0 or "date" not in raw.columns:
+        return np.empty(0, dtype=np.int32)
+    days = np.array([_parse_int_date(v) for v in raw["date"].tolist()], dtype=np.int64)
+    days = days[days > 0]
+    return np.sort(days).astype(np.int32)
+
+
+def check_bars_complete(
+    raw: pd.DataFrame | None,
+    code: int,
+    start: int,
+    end: int,
+    meta: pd.DataFrame | None,
+    cal: Calendar,
+) -> bool:
+    """§3.4 的单只股票完整性检查（在过滤之前做）。
+
+    - 期望区间 = ``[max(start, ipo_date), min(end, 退市前最后一个交易日)]``；区间内没有交易日 → 完整；
+    - BaoStock 停牌日会返回 ``tradestatus=0`` 的行（实测），因此**过滤前**的行数必须等于期望区间内
+      的交易日数，且第一天、最后一天与期望区间一致；退市股最后一行可以是 ``out_date`` 前一个交易日，
+      也可以是 ``out_date`` 当天的占位行（见 ``_expected_ranges``）；
+    - 期望区间内有交易日但返回 0 行 → 不完整（视为请求失败，不得标记为完成）；
+    - ``_BS_RETURNS_SUSPEND_ROWS = False``（数据源行为变化时）退化为备用检查：只比较首末日。
+    """
+    ranges = _expected_ranges(code, start, end, meta, cal)
+    if not ranges:
+        return True
+    days = _raw_dates(raw)
+    if days.size == 0:
+        return False
+    for first_open, last_open, n_expected in ranges:
+        if int(days[0]) != first_open or int(days[-1]) != last_open:
+            continue
+        if _BS_RETURNS_SUSPEND_ROWS and days.size != n_expected:
+            continue
+        return True
+    return False
+
+
+def _fetch_raw_bars(code: int, start: int, end: int, adjust: str = _BS_ADJUST_NONE) -> pd.DataFrame:
+    """单只股票的原始字符串日线（§3.4 第 3 步；失败由 ``bs_query`` 抛 ``DataSourceError``）。"""
+    return bs_query(
+        "query_history_k_data_plus",
+        to_bs_code(int(code)),
+        BS_DAILY_FIELDS,
+        start_date=_fmt_date(start),
+        end_date=_fmt_date(end),
+        frequency="d",
+        adjustflag=str(adjust),
+    )
+
+
+def _numeric_column(raw: pd.DataFrame, name: str, size: int) -> np.ndarray:
+    """取数值列（缺失或空字符串 → 0）；列不存在时返回全 0 数组。"""
+    if name not in raw.columns:
+        return np.zeros(int(size), dtype=np.float64)
+    return pd.to_numeric(raw[name], errors="coerce").fillna(0).to_numpy()
+
+
+def _bs_bars_frame(raw: pd.DataFrame | None, code: int) -> pd.DataFrame:
+    """把 BaoStock 原始字符串日线转成标准列（元；§3.4 第 3 步）。
+
+    只保留 ``tradestatus == 1`` 且 ``volume > 0`` 的行（停牌日不写入）；空字符串视为缺失，
+    导致价格/成交缺失的行被剔除并记录日志。
+    """
+    numeric_names = ("open", "high", "low", "close", "preclose", "volume", "amount")
+    if raw is None or len(raw) == 0:
+        return pd.DataFrame({name: pd.Series([], dtype="float64") for name in _BAR_STANDARD_COLUMNS})
+    missing_cols = [name for name in ("date", *numeric_names) if name not in raw.columns]
+    if missing_cols:
+        raise DataIntegrityError(f"BaoStock 日线缺少列：{missing_cols}")
+    days = np.array([_parse_int_date(v) for v in raw["date"].tolist()], dtype=np.int64)
+    status = _numeric_column(raw, "tradestatus", days.size)
+    is_st = _numeric_column(raw, "isST", days.size)
+    values = {name: pd.to_numeric(raw[name], errors="coerce").to_numpy(dtype=np.float64) for name in numeric_names}
+    traded = (status == 1) & (days > 0) & np.isfinite(values["volume"]) & (values["volume"] > 0)
+    finite = np.logical_and.reduce([np.isfinite(arr) for arr in values.values()])
+    dropped = traded & ~finite
+    if dropped.any():
+        logger.warning("代码 %06d 有 %d 行 tradestatus=1 但价格或成交为空，已剔除", int(code), int(dropped.sum()))
+    keep = traded & finite
+    out = pd.DataFrame({"code": np.full(int(keep.sum()), int(code), dtype=np.int64), "date": days[keep]})
+    for name in numeric_names:
+        out[name] = values[name][keep]
+    out["is_st"] = (is_st[keep] != 0).astype(np.int8)
+    return out.loc[:, list(_BAR_STANDARD_COLUMNS)]
+
+
+def fetch_bars_baostock(codes: list[int], start: int, end: int) -> pd.DataFrame:
+    """逐只拉取不复权日线并转成标准列（§3.4 第 3 步；T07 的缺口回补也用它）。
+
+    需要已在 ``bs_session`` 中（或由 ``bs_query`` 自动登录）；任何请求失败都抛
+    ``DataSourceError``（不返回部分结果）。返回值按 (code, date) 升序，单位为元 / 股。
+    """
+    frames: list[pd.DataFrame] = []
+    for code in codes:
+        frame = _bs_bars_frame(_fetch_raw_bars(int(code), start, end), int(code))
+        if len(frame):
+            frames.append(frame)
+    if not frames:
+        return pd.DataFrame({name: pd.Series([], dtype="float64") for name in _BAR_STANDARD_COLUMNS})
+    out = pd.concat(frames, ignore_index=True)
+    return out.sort_values(["code", "date"], kind="stable").reset_index(drop=True)
+
+
+def _frames_identical(a: pd.DataFrame | None, b: pd.DataFrame | None) -> bool:
+    """两次原始返回是否逐单元格完全相同（列名、行数、每个值）。"""
+    if a is None or b is None:
+        return a is None and b is None
+    if a.shape != b.shape or list(a.columns) != list(b.columns):
+        return False
+    left = a.fillna("").astype(str).to_numpy()
+    right = b.fillna("").astype(str).to_numpy()
+    return bool((left == right).all())
+
+
+def _fetch_bars_checked(
+    code: int, start: int, end: int, meta: pd.DataFrame | None, cal: Calendar
+) -> tuple[pd.DataFrame | None, str]:
+    """拉取 + 完整性检查（§3.4）：返回 ``(原始表, 警告)``；放弃时返回 ``(None, 原因)``。
+
+    - 不完整则重新请求；**连续两次结果完全相同**的不完整结果接受并给出警告；
+    - 最多请求 ``_BARS_MAX_ATTEMPTS`` 次，仍不一致/不完整 → 交给 retry；
+    - 期望区间内有交易日但返回 0 行：视为请求失败，直接进 retry（不套用“两次相同即接受”）。
+    """
+    ranges = _expected_ranges(code, start, end, meta, cal)
+    n_expected = min((item[2] for item in ranges), default=0)
+    previous: pd.DataFrame | None = None
+    for attempt in range(1, _BARS_MAX_ATTEMPTS + 1):
+        raw = _fetch_raw_bars(code, start, end)
+        if n_expected > 0 and len(raw) == 0:
+            logger.warning("代码 %06d 第 %d 次请求返回 0 行（期望 %d 个交易日）", int(code), attempt, n_expected)
+            previous = raw
+            continue
+        if check_bars_complete(raw, code, start, end, meta, cal):
+            return raw, ""
+        if previous is not None and _frames_identical(previous, raw):
+            message = (
+                f"代码 {int(code):06d} 连续两次返回相同的不完整历史"
+                f"（期望 {n_expected} 行，实得 {len(raw)} 行），已接受"
+            )
+            logger.warning(message)
+            return raw, message
+        previous = raw
+    return None, f"代码 {int(code):06d} 连续 {_BARS_MAX_ATTEMPTS} 次未通过完整性检查（期望 {n_expected} 行）"
+
+
+def _batch_dir() -> Path:
+    """冷启动批次目录 ``data/coldstart``（§3.2）。"""
+    return config.PATHS.data_dir / "coldstart"
+
+
+def _batch_files() -> list[Path]:
+    """按批次编号升序返回已写入的批次文件。"""
+    directory = _batch_dir()
+    if not directory.exists():
+        return []
+    return sorted(directory.glob(f"{_BATCH_PREFIX}*.parquet"))
+
+
+def _next_batch_index() -> int:
+    """下一个批次编号（已有批次的最大编号 + 1；续传时不覆盖旧批次文件）。"""
+    used: list[int] = []
+    for path in _batch_files():
+        tail = path.stem[len(_BATCH_PREFIX) :]
+        if tail.isdigit():
+            used.append(int(tail))
+    return max(used) + 1 if used else 0
+
+
+def _write_batch(index: int, table: pa.Table) -> Path:
+    """原子写入 ``data/coldstart/batch_XXXX.parquet``（必须写成功后才能更新 codes_done）。"""
+    return _write_atomic(_as_daily(table), _batch_dir() / f"{_BATCH_PREFIX}{index:04d}.parquet")
+
+
+def _reset_batch_dir() -> None:
+    """删除冷启动批次目录（合并成功后清理，§3.4 第 6 步）。"""
+    directory = _batch_dir()
+    if directory.exists():
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _empty_daily() -> pa.Table:
+    """空的 SCHEMA 表。"""
+    return pa.table({name: pa.array([], type=SCHEMA.field(name).type) for name in SCHEMA.names})
+
+
+def _concat_daily_tables(tables: list[pa.Table]) -> pa.Table:
+    """把多张 SCHEMA 表拼成一张并按 (code, date) 升序；空列表返回空表。"""
+    if not tables:
+        return _empty_daily()
+    if len(tables) == 1:
+        return _sort_daily(tables[0].cast(SCHEMA))
+    return _sort_daily(pa.concat_tables([table.cast(SCHEMA) for table in tables]))
+
+
+def _fetch_batch_frames(
+    codes: list[int], start: int, end: int, meta, cal, warnings: list[str]
+) -> tuple[list[pa.Table], list[int], list[int]]:
+    """逐只拉取一批代码：返回 (SCHEMA 表列表, 成功的代码, 失败的代码)。"""
+    tables: list[pa.Table] = []
+    done: list[int] = []
+    failed: list[int] = []
+    for code in codes:
+        try:
+            raw, warning = _fetch_bars_checked(code, start, end, meta, cal)
+        except DataSourceError as exc:
+            raw, warning = None, f"代码 {int(code):06d} 请求失败：{_short_error(exc)}"
+        if warning:
+            warnings.append(warning)
+        if raw is None:
+            failed.append(int(code))
+            continue
+        frame = _bs_bars_frame(raw, int(code))
+        done.append(int(code))
+        if len(frame):
+            tables.append(normalize_bars(frame))
+    return tables, done, failed
+
+
+def _process_batches(
+    todo: list[int], start: int, end: int, meta, cal, state: dict, warnings: list[str]
+) -> list[int]:
+    """§3.4 第 3–5 步：每批 ``BS_RELOGIN_EVERY`` 只；先写批次文件、再更新 codes_done；失败的进 retry。"""
+    cs = state["cold_start"]
+    batch_size = max(int(config.BS_RELOGIN_EVERY), 1)
+    retry: list[int] = []
+    for offset in range(0, len(todo), batch_size):
+        batch = todo[offset : offset + batch_size]
+        tables, done, failed = _fetch_batch_frames(batch, start, end, meta, cal, warnings)
+        retry.extend(failed)
+        if done:
+            index = _next_batch_index()
+            _write_batch(index, _concat_daily_tables(tables))  # 先写批次文件
+            cs["codes_done"] = list(cs.get("codes_done", [])) + done
+            logger.info(
+                "冷启动批次 %04d：完成 %d 只（累计 %d），本批待重试 %d 只",
+                index,
+                len(done),
+                len(cs["codes_done"]),
+                len(failed),
+            )
+        cs["retry"] = list(retry)
+        save_state(state)  # 写入成功后再更新 codes_done
+    return retry
+
+
+def _retry_round(
+    retry: list[int], start: int, end: int, meta, cal, state: dict, warnings: list[str]
+) -> list[int]:
+    """§3.4 第 5 步：全部批次结束后集中重试一轮；成功的写入重试批次，仍失败的记入 failed。"""
+    cs = state["cold_start"]
+    if not retry:
+        cs["retry"] = []
+        cs["failed"] = []
+        save_state(state)
+        return []
+    tables, done, failed = _fetch_batch_frames(retry, start, end, meta, cal, warnings)
+    if done:
+        _write_batch(_next_batch_index(), _concat_daily_tables(tables))
+        cs["codes_done"] = list(cs.get("codes_done", [])) + done
+    cs["retry"] = []
+    cs["failed"] = failed
+    save_state(state)
+    logger.info(
+        "冷启动集中重试：成功 %d 只，仍失败 %d 只%s",
+        len(done),
+        len(failed),
+        f"（{failed[:10]}）" if failed else "",
+    )
+    return failed
+
+
+def _writer_kwargs(delta: bool) -> dict:
+    """``ParquetWriter`` 的构造参数（``row_group_size`` 是 ``write_table`` 的参数，不能在构造函数里）。"""
+    params = _daily_kwargs(delta)
+    params.pop("row_group_size", None)
+    return params
+
+
+def _unlink_quiet(path: Path) -> None:
+    """删除临时文件；文件仍被占用（Windows 上常见）时忽略，避免掩盖原始异常。"""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.debug("删除临时文件失败：%s", path.name)
+
+
+def _code_slabs(path: Path) -> dict[int, tuple[int, int]]:
+    """读批次文件的 code 列，返回 ``{code: (起始行, 结束行)}``（要求行按 code 升序、同一 code 连续）。"""
+    codes = pq.read_table(path, columns=["code"]).column("code").to_numpy(zero_copy_only=False)
+    starts, ends = _code_runs(codes)
+    return {int(codes[s]): (int(s), int(e)) for s, e in zip(starts, ends)}
+
+
+def _rewrite_delta(path: Path) -> None:
+    """把已写好的 ``daily.parquet.tmp`` 流式重写为价格列 DELTA 编码（§3.8 的 100MB 上限）。"""
+    new_tmp = path.with_name(path.name + ".delta")
+    reader = pq.ParquetFile(path)
+    try:
+        with pq.ParquetWriter(new_tmp, SCHEMA, **_writer_kwargs(True)) as writer:
+            for batch in reader.iter_batches(batch_size=_MERGE_ROW_GROUP):
+                writer.write_table(pa.Table.from_batches([batch]).cast(SCHEMA))
+        os.replace(new_tmp, path)
+    except Exception:
+        _unlink_quiet(new_tmp)
+        raise
+
+
+def _finalize_daily_tmp(tmp: Path, rows: int) -> tuple[int, float]:
+    """超过 ``MAX_FILE_MB`` 时改用 DELTA 编码重写 tmp，然后原子替换 daily.parquet（旧文件改名 .bak）。"""
+    daily = config.PATHS.daily_file
+    if tmp.stat().st_size > config.STRATEGY.MAX_FILE_MB * 1024 * 1024:
+        logger.info("daily.parquet 超过 %.0fMB，价格列改用 DELTA 编码重写", config.STRATEGY.MAX_FILE_MB)
+        _rewrite_delta(tmp)
+    size_mb = tmp.stat().st_size / (1024.0 * 1024.0)
+    if daily.exists():
+        os.replace(daily, daily.with_name(daily.name + ".bak"))
+    os.replace(tmp, daily)
+    return int(rows), round(size_mb, 3)
+
+
+def _merge_coldstart(batch_files: list[Path]) -> tuple[int, float]:
+    """流式合并全部批次（§3.4 第 6 步）：按 code 升序从各批次切片写入 tmp，内存只保留少数批次。
+
+    同一只股票出现在多个批次（崩溃续传后的重复拉取）时保留后写入的那一份；输出按
+    (code, date) 升序、主键唯一，写完后原子替换 daily.parquet。
+    """
+    slabs: dict[int, tuple[int, int, int]] = {}
+    for idx, path in enumerate(batch_files):
+        for code, (begin, end) in _code_slabs(path).items():
+            slabs[code] = (idx, begin, end)
+    daily = config.PATHS.daily_file
+    tmp = daily.with_name(daily.name + ".tmp")
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    cache: dict[int, pa.Table] = {}
+
+    def _table(idx: int) -> pa.Table:
+        if idx not in cache:
+            if len(cache) >= _MERGE_CACHE_FILES:
+                cache.pop(next(iter(cache)))
+            cache[idx] = pq.read_table(batch_files[idx]).cast(SCHEMA)
+        return cache[idx]
+
+    rows = sum(end - begin for _, begin, end in slabs.values())
+    try:
+        with pq.ParquetWriter(tmp, SCHEMA, **_writer_kwargs(False)) as writer:
+            buffer: list[pa.Table] = []
+            buffered = 0
+            for code in sorted(slabs):
+                idx, begin, end = slabs[code]
+                buffer.append(_table(idx).slice(begin, end - begin))
+                buffered += end - begin
+                if buffered >= _MERGE_ROW_GROUP:
+                    writer.write_table(pa.concat_tables(buffer))
+                    buffer, buffered = [], 0
+            if buffer:
+                writer.write_table(pa.concat_tables(buffer))
+            if not rows:
+                writer.write_table(_empty_daily())
+        return _finalize_daily_tmp(tmp, rows)
+    except Exception:
+        _unlink_quiet(tmp)
+        raise
+
+
+def _batch_rows(batch_files: list[Path]) -> pa.Table:
+    """把批次文件读成一张按 (code, date) 去重排序的表（只用于“已有 daily 时并入新行”的小批量场景）。"""
+    if not batch_files:
+        return _empty_daily()
+    tables = [pq.read_table(path).cast(SCHEMA) for path in batch_files]
+    return upsert(_empty_daily(), _sort_daily(pa.concat_tables(tables)))
+
+
+def _merge_into_existing(new_table: pa.Table) -> tuple[int, float]:
+    """把新行并入已有 daily.parquet（流式）：新数据优先，输出按 (code, date) 升序。"""
+    daily = config.PATHS.daily_file
+    tmp = daily.with_name(daily.name + ".tmp")
+    new_table = _sort_daily(_as_daily(new_table))
+    new_codes = np.unique(new_table.column("code").to_numpy(zero_copy_only=False)).astype(np.int32)
+    value_set = pa.array(new_codes, type=pa.int32())
+    written = 0
+    pending: pa.Table | None = None
+    idx = 0
+    reader = pq.ParquetFile(daily)
+
+    def _new_rows(code: int) -> pa.Table:
+        return new_table.filter(pc.equal(new_table.column("code"), pa.scalar(code, pa.int32())))
+
+    try:
+        with pq.ParquetWriter(tmp, SCHEMA, **_writer_kwargs(False)) as writer:
+            chunks = itertools.chain(reader.iter_batches(batch_size=_MERGE_ROW_GROUP), [None])
+            for batch in chunks:
+                if batch is not None:
+                    chunk = pa.Table.from_batches([batch]).cast(SCHEMA)
+                    chunk = chunk.filter(pc.invert(pc.is_in(chunk.column("code"), value_set=value_set)))
+                    if pending is not None and pending.num_rows:
+                        chunk = pa.concat_tables([pending, chunk])
+                    pending = chunk
+                while idx < new_codes.size:
+                    code = int(new_codes[idx])
+                    if pending is not None and pending.num_rows:
+                        codes = pending.column("code").to_numpy(zero_copy_only=False)
+                        k = int(np.searchsorted(codes, code, side="left"))
+                        if k > 0:
+                            writer.write_table(pending.slice(0, k))
+                            written += k
+                            pending = pending.slice(k)
+                            codes = codes[k:]
+                        if codes.size and int(codes[0]) <= code:
+                            break  # 现有文件里还有更小的代码，等下一块
+                    part = _new_rows(code)
+                    if part.num_rows:
+                        writer.write_table(part)
+                        written += part.num_rows
+                    idx += 1
+                if pending is not None and pending.num_rows and idx >= new_codes.size:
+                    writer.write_table(pending)
+                    written += pending.num_rows
+                    pending = None
+    except Exception:
+        _unlink_quiet(tmp)
+        raise
+    finally:
+        reader.close()  # 释放对旧文件的句柄（Windows 上否则无法改名成 .bak）
+    return _finalize_daily_tmp(tmp, written)
+
+
+def _merge_batches(batch_files: list[Path]) -> tuple[int, float]:
+    """合并批次文件到 daily.parquet（§3.4 第 6 步）：全新库流式合并；已有库时把新行并入。"""
+    if not batch_files:
+        raise DataSourceError("没有可合并的冷启动批次文件")
+    if config.PATHS.daily_file.exists():
+        return _merge_into_existing(_batch_rows(batch_files))
+    return _merge_coldstart(batch_files)
+
+
+def _daily_stats() -> tuple[int, float]:
+    """现有 daily.parquet 的行数与大小（MB）；文件不存在时返回 ``(0, 0.0)``。"""
+    path = config.PATHS.daily_file
+    if not path.exists():
+        return 0, 0.0
+    return int(pq.ParquetFile(path).metadata.num_rows), path.stat().st_size / (1024.0 * 1024.0)
+
+
+def _write_coldstart_gbase() -> int:
+    """冷启动：g_base 全部为 1（每只股票在库中第一根 K 线处的因子，§3.3）；返回代码数。
+
+    已有 g_base 的股票保留原锚点（补跑场景），只有新股票写 1。
+    """
+    table = pq.read_table(config.PATHS.daily_file, columns=["code"])
+    codes = np.unique(table.column("code").to_numpy(zero_copy_only=False)).astype(np.int64)
+    values = np.ones(codes.size, dtype=np.float64)
+    existing = read_gbase()
+    if len(existing):
+        mapping = dict(zip(existing["code"].astype(np.int64), existing["g_base"].astype(np.float64)))
+        values = np.array([mapping.get(int(code), 1.0) for code in codes], dtype=np.float64)
+    write_gbase(pd.DataFrame({"code": codes, "g_base": values}))
+    return int(codes.size)
+
+
+def _hist_from_em(raw: pd.DataFrame) -> pd.DataFrame:
+    """东财历史日线（列名为中文）→ 标准列：价格元、volume 手→股、amount 元。"""
+    required = ["日期", "开盘", "最高", "最低", "收盘", "成交量", "成交额"]
+    missing = [col for col in required if col not in raw.columns]
+    if missing:
+        raise DataSourceError(f"东财历史日线缺少列：{missing}")
+    return pd.DataFrame(
+        {
+            "date": np.array([_parse_int_date(v) for v in raw["日期"].tolist()], dtype=np.int64),
+            "open": pd.to_numeric(raw["开盘"], errors="coerce").to_numpy(np.float64),
+            "high": pd.to_numeric(raw["最高"], errors="coerce").to_numpy(np.float64),
+            "low": pd.to_numeric(raw["最低"], errors="coerce").to_numpy(np.float64),
+            "close": pd.to_numeric(raw["收盘"], errors="coerce").to_numpy(np.float64),
+            "volume": pd.to_numeric(raw["成交量"], errors="coerce").to_numpy(np.float64) * 100.0,
+            "amount": pd.to_numeric(raw["成交额"], errors="coerce").to_numpy(np.float64),
+        }
+    )
+
+
+def _hist_from_sina(raw: pd.DataFrame) -> pd.DataFrame:
+    """新浪历史日线（英文列名，volume 已经是股）→ 标准列。"""
+    required = ["date", "open", "high", "low", "close", "volume", "amount"]
+    missing = [col for col in required if col not in raw.columns]
+    if missing:
+        raise DataSourceError(f"新浪历史日线缺少列：{missing}")
+    return pd.DataFrame(
+        {
+            "date": np.array([_parse_int_date(v) for v in raw["date"].tolist()], dtype=np.int64),
+            "open": pd.to_numeric(raw["open"], errors="coerce").to_numpy(np.float64),
+            "high": pd.to_numeric(raw["high"], errors="coerce").to_numpy(np.float64),
+            "low": pd.to_numeric(raw["low"], errors="coerce").to_numpy(np.float64),
+            "close": pd.to_numeric(raw["close"], errors="coerce").to_numpy(np.float64),
+            "volume": pd.to_numeric(raw["volume"], errors="coerce").to_numpy(np.float64),
+            "amount": pd.to_numeric(raw["amount"], errors="coerce").to_numpy(np.float64),
+        }
+    )
+
+
+def _fetch_hist_em(code: int, start: int, end: int) -> pd.DataFrame:
+    """AKShare 东财不复权历史日线（§2.3；akshare 1.20.46+ 的接口名是 ``stock_zh_a_hist_em``）。"""
+    ak = _akshare()
+    func = getattr(ak, "stock_zh_a_hist_em", None) or getattr(ak, "stock_zh_a_hist", None)
+    if not callable(func):
+        raise DataSourceError("akshare 没有东财历史日线接口（stock_zh_a_hist_em）")
+    raw = func(
+        symbol=f"{int(code):06d}", period="daily", start_date=str(int(start)), end_date=str(int(end)), adjust=""
+    )
+    if raw is None or len(raw) == 0:
+        raise DataSourceError(f"东财历史日线返回空结果：{int(code):06d}")
+    out = _hist_from_em(raw)
+    return out[(out["date"] >= int(start)) & (out["date"] <= int(end))].reset_index(drop=True)
+
+
+def _fetch_hist_sina(code: int, start: int, end: int) -> pd.DataFrame:
+    """AKShare 新浪不复权历史日线（东财被限流时的备用源，与交易日历的回退顺序一致）。"""
+    raw = _akshare().stock_zh_a_hist_sina(symbol=to_bs_code(int(code)).replace(".", ""))
+    if raw is None or len(raw) == 0:
+        raise DataSourceError(f"新浪历史日线返回空结果：{int(code):06d}")
+    out = _hist_from_sina(raw)
+    return out[(out["date"] >= int(start)) & (out["date"] <= int(end))].reset_index(drop=True)
+
+
+def _fetch_hist_source(code: int, start: int, end: int) -> tuple[pd.DataFrame, str]:
+    """跨源核对用的 AKShare 不复权历史（§3.6）：东财优先、失败回退新浪；返回 ``(标准列, 源名)``。
+
+    每次请求后间隔 ≥ 0.5 秒（§2.3）。两个源都失败时抛 ``DataSourceError``。
+    """
+    errors: list[str] = []
+    for name, fetcher in (("em", _fetch_hist_em), ("sina", _fetch_hist_sina)):
+        try:
+            return fetcher(int(code), int(start), int(end)), name
+        except Exception as exc:  # noqa: BLE001 - 任一源失败都尝试下一个
+            errors.append(f"{name}：{_short_error(exc)}")
+            logger.warning("跨源核对 %s 接口失败（%06d）：%s", name, int(code), _short_error(exc))
+        finally:
+            _sleep(_CROSSCHECK_INTERVAL)
+    raise DataSourceError(f"AKShare 历史日线不可用（{int(code):06d}）：" + "；".join(errors))
+
+
+def _fetch_hist_akshare(code: int, start: int, end: int) -> pd.DataFrame:
+    """跨源核对用的 AKShare 不复权历史（只返回数据，不关心用了哪个源）。"""
+    return _fetch_hist_source(code, start, end)[0]
+
+
+_CROSSCHECK_DETAIL_ROWS: int = 20  # 跨源核对明细最多列出的行数
+_CROSSCHECK_SINA_VOL_REL_TOL: float = 0.001  # 新浪回退源：成交量容差放宽到 0.1%（实测与 BaoStock 差 0.01–0.02%）
+_HIST_COLUMNS: tuple[str, ...] = ("open", "high", "low", "close")
+
+
+def _num_or_none(value: object) -> int | None:
+    """整数值或 None（NaN / 缺失 → None），用于明细展示。"""
+    try:
+        if value is None or pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        return None
+    return int(value)
+
+
+def _compare_hist(
+    code: int, ours: pa.Table, theirs: pd.DataFrame, vol_rel_tol: float = 0.0
+) -> tuple[int, int, list[dict]]:
+    """按日期并集比较 OHLC（整数分完全相等）与 volume：返回 (比较行数, 不一致行数, 明细)。
+
+    volume 容差 = ``max(1 手, vol_rel_tol × 跨源成交量)``：东财源与库里同样来自「手」→ 容差 1 手；
+    新浪回退源的成交量精度较低，用 ``_CROSSCHECK_SINA_VOL_REL_TOL`` 放宽（OHLC 仍必须完全相等）。
+    """
+    mine = pd.DataFrame(
+        {
+            "date": ours.column("date").to_numpy(zero_copy_only=False).astype(np.int64),
+            "open": ours.column("open").to_numpy(zero_copy_only=False).astype(np.int64),
+            "high": ours.column("high").to_numpy(zero_copy_only=False).astype(np.int64),
+            "low": ours.column("low").to_numpy(zero_copy_only=False).astype(np.int64),
+            "close": ours.column("close").to_numpy(zero_copy_only=False).astype(np.int64),
+            "volume": ours.column("volume").to_numpy(zero_copy_only=False).astype(np.int64),
+        }
+    )
+    ak = theirs.loc[:, ["date", *list(_HIST_COLUMNS), "volume"]].copy()
+    for col in _HIST_COLUMNS:
+        ak[col] = _to_cents(ak[col].to_numpy(np.float64))
+    ak["volume"] = _round_half_up(ak["volume"].to_numpy(np.float64))
+    merged = mine.merge(ak, on="date", how="outer", suffixes=("", "_ak"), indicator=True)
+    both = merged["_merge"].to_numpy() == "both"
+    bad = ~both
+    for col in _HIST_COLUMNS:
+        bad |= both & (merged[col].to_numpy(np.float64) != merged[f"{col}_ak"].to_numpy(np.float64))
+    ak_volume = merged["volume_ak"].to_numpy(np.float64)
+    volume_tol = np.maximum(float(_CROSSCHECK_VOL_TOL), np.abs(ak_volume) * float(vol_rel_tol))
+    bad |= both & (np.abs(merged["volume"].to_numpy(np.float64) - ak_volume) > volume_tol)
+    details: list[dict] = []
+    for idx in np.flatnonzero(bad)[:_CROSSCHECK_DETAIL_ROWS]:
+        row = merged.iloc[int(idx)]
+        if row["_merge"] == "right_only":
+            reason = "库中缺少该交易日"
+        elif row["_merge"] == "left_only":
+            reason = "跨源缺少该交易日"
+        elif any(row[col] != row[f"{col}_ak"] for col in _HIST_COLUMNS):
+            reason = "OHLC 不一致"
+        else:
+            reason = "成交量不一致"
+        details.append(
+            {
+                "code": int(code),
+                "date": _num_or_none(row["date"]),
+                "reason": reason,
+                "ours": {"open": _num_or_none(row["open"]), "high": _num_or_none(row["high"]),
+                         "low": _num_or_none(row["low"]), "close": _num_or_none(row["close"]),
+                         "volume": _num_or_none(row["volume"])},
+                "akshare": {"open": _num_or_none(row["open_ak"]), "high": _num_or_none(row["high_ak"]),
+                            "low": _num_or_none(row["low_ak"]), "close": _num_or_none(row["close_ak"]),
+                            "volume": _num_or_none(row["volume_ak"])},
+            }
+        )
+    return int(len(merged)), int(bad.sum()), details
+
+
+def cross_check(n_codes: int) -> dict:
+    """跨源核对（§3.6；T05）：随机抽 ``n_codes`` 只主板股票，与 AKShare 不复权历史比较整个窗口。
+
+    比较规则：OHLC 必须完全相等（整数分）、volume 差 ≤ 1 手（100 股；新浪回退源放宽到 0.1%）；
+    日期并集里的缺失行也记为不一致。不一致行占比 > 0.1% 时告警并列出明细。
+    随机种子 = 今天，同一天可复现。
+    """
+    path = config.PATHS.daily_file
+    if not path.exists():
+        raise DataSourceError("daily.parquet 不存在，无法做跨源核对")
+    all_codes = np.unique(pq.read_table(path, columns=["code"]).column("code").to_numpy(zero_copy_only=False))
+    n = min(max(int(n_codes), 0), int(all_codes.size))
+    rng = np.random.default_rng(_today())
+    picked = np.sort(rng.choice(all_codes, size=n, replace=False)) if n else np.empty(0, dtype=np.int64)
+    total = mismatch = compared = 0
+    details: list[dict] = []
+    errors: list[str] = []
+    sources: dict[str, int] = {"em": 0, "sina": 0}
+    for code in picked:
+        ours = pq.read_table(path, filters=[("code", "=", int(code))])
+        if ours.num_rows == 0:
+            continue
+        dates = ours.column("date").to_numpy(zero_copy_only=False).astype(np.int64)
+        try:
+            theirs, source = _fetch_hist_source(int(code), int(dates.min()), int(dates.max()))
+        except DataSourceError as exc:
+            errors.append(_short_error(exc))
+            continue
+        tol = 0.0 if source == "em" else _CROSSCHECK_SINA_VOL_REL_TOL
+        rows, bad, items = _compare_hist(int(code), ours, theirs, tol)
+        compared += 1
+        sources[source] = sources.get(source, 0) + 1
+        total += rows
+        mismatch += bad
+        if len(details) < _CROSSCHECK_DETAIL_ROWS:
+            details.extend(items[: _CROSSCHECK_DETAIL_ROWS - len(details)])
+    ratio = float(mismatch) / float(total) if total else 0.0
+    ok = total > 0 and ratio <= _CROSSCHECK_MAX_RATIO
+    if ok:
+        logger.info(
+            "跨源核对通过：%d 只 / %d 行，不一致 %d 行（%.4f%%），数据源 %s",
+            compared, total, mismatch, ratio * 100.0, sources,
+        )
+    else:
+        logger.error(
+            "跨源核对不一致行占比 %.4f%%（%d / %d 行，阈值 %.2f%%），数据源 %s，失败代码 %d 只；明细前 5 条：%s",
+            ratio * 100.0, mismatch, total, _CROSSCHECK_MAX_RATIO * 100.0, sources, len(errors), details[:5],
+        )
+    return {
+        "n_codes": int(n),
+        "compared_codes": int(compared),
+        "rows": int(total),
+        "mismatch_rows": int(mismatch),
+        "mismatch_ratio": round(ratio, 6),
+        "threshold": _CROSSCHECK_MAX_RATIO,
+        "ok": bool(ok),
+        "sources": sources,
+        "details": details,
+        "errors": errors,
+    }
+
+
+def _split_codes(n_extra: int = 3) -> list[int]:
+    """挑出库中窗口内送转比例最大的几只股票（r > 1.02），作为复权校验的补充样本。"""
+    hist = read_daily(columns=["code", "date", "close", "preclose"])
+    codes = hist.column("code").to_numpy(zero_copy_only=False)
+    close = hist.column("close").to_numpy(zero_copy_only=False).astype(np.float64)
+    pre = hist.column("preclose").to_numpy(zero_copy_only=False).astype(np.float64)
+    del hist
+    if codes.size < 2:
+        return []
+    starts, _ = _code_runs(codes)
+    ratio = _ex_ratios(codes, close, pre)
+    first = np.zeros(codes.size, dtype=bool)
+    first[starts] = True
+    big = ~first & (ratio > 1.02)
+    best: dict[int, float] = {}
+    for code, value in zip(codes[big], ratio[big]):
+        best[int(code)] = max(best.get(int(code), 0.0), float(value))
+    ranked = sorted(best, key=lambda c: (-best[c], c))
+    return ranked[: max(int(n_extra), 0)]
+
+
+def _front_adjusted(code_table: pa.Table, gbase: pd.DataFrame) -> pd.DataFrame:
+    """本库推导的前复权收盘价（§3.3 的 ``P^q_s(t) = close_raw × G_s / G_t``）。"""
+    table = _sort_daily(code_table)
+    g = compute_g(
+        table.column("code").to_numpy(zero_copy_only=False),
+        table.column("close").to_numpy(zero_copy_only=False).astype(np.float64),
+        table.column("preclose").to_numpy(zero_copy_only=False).astype(np.float64),
+        gbase,
+    )
+    close = table.column("close").to_numpy(zero_copy_only=False).astype(np.float64)
+    return pd.DataFrame(
+        {
+            "date": table.column("date").to_numpy(zero_copy_only=False).astype(np.int64),
+            "ours": close / 100.0 * g / g[-1],
+        }
+    )
+
+
+def verify_adjustment(codes: list[int] | None = None) -> dict:
+    """复权校验（§3.3；T05）：本库推导的前复权收盘价 vs BaoStock ``adjustflag=2``。
+
+    默认样本 = 600519、000001、600036 + 窗口内送转比例最大的股票；逐行计算相对误差，
+    最大相对误差 > 0.2% 时告警。返回 ``{"ok", "max_rel_err", "threshold", "codes"}``。
+    """
+    picked = list(_ADJUST_CHECK_CODES) if codes is None else [int(c) for c in codes]
+    if codes is None:
+        picked += _split_codes()
+    hist = read_daily(columns=["code", "date", "close", "preclose"])
+    gbase = read_gbase()
+    results: list[dict] = []
+    max_err = 0.0
+    with bs_session():
+        for code in dict.fromkeys(picked):
+            sub = hist.filter(pc.equal(hist.column("code"), pa.scalar(int(code), pa.int32())))
+            if sub.num_rows == 0:
+                results.append({"code": int(code), "rows": 0, "max_rel_err": None, "error": "库中没有该股票"})
+                continue
+            ours = _front_adjusted(sub, gbase)
+            try:
+                raw = _fetch_raw_bars(int(code), int(ours["date"].iloc[0]), int(ours["date"].iloc[-1]), adjust=_BS_ADJUST_FRONT)
+            except DataSourceError as exc:
+                results.append({"code": int(code), "rows": 0, "max_rel_err": None, "error": _short_error(exc)})
+                continue
+            if len(raw) == 0 or "date" not in raw.columns:
+                results.append({"code": int(code), "rows": 0, "max_rel_err": None, "error": "BaoStock 前复权返回 0 行"})
+                continue
+            bao_dates = np.array([_parse_int_date(v) for v in raw["date"].tolist()], dtype=np.int64)
+            bao = pd.to_numeric(raw["close"], errors="coerce").to_numpy(np.float64) if len(raw) else np.empty(0)
+            merged = ours.merge(pd.DataFrame({"date": bao_dates, "bao": bao}), on="date", how="inner")
+            if len(merged) == 0:
+                results.append({"code": int(code), "rows": 0, "max_rel_err": None, "error": "没有可比较的日期"})
+                continue
+            with np.errstate(divide="ignore", invalid="ignore"):
+                err = np.abs(merged["ours"].to_numpy() - merged["bao"].to_numpy()) / np.abs(merged["bao"].to_numpy())
+            err = err[np.isfinite(err)]
+            value = float(err.max()) if err.size else 0.0
+            max_err = max(max_err, value)
+            results.append({"code": int(code), "rows": int(len(merged)), "max_rel_err": round(value, 8)})
+    ok = bool(results) and all(
+        item.get("max_rel_err") is not None and item["max_rel_err"] <= _ADJUST_MAX_REL_ERR for item in results
+    )
+    if ok:
+        logger.info("复权校验通过：%d 只，最大相对误差 %.2e（阈值 %.1f%%）", len(results), max_err, _ADJUST_MAX_REL_ERR * 100.0)
+    else:
+        logger.error("复权校验未通过：最大相对误差 %.4f（阈值 %.1f%%），明细：%s", max_err, _ADJUST_MAX_REL_ERR * 100.0, results)
+    return {"ok": bool(ok), "max_rel_err": float(max_err), "threshold": _ADJUST_MAX_REL_ERR, "codes": results}
+
+
+def _safe_check(name: str, func, warnings: list[str]) -> dict:
+    """运行核对步骤（§3.4 第 7 步）；任何异常只记录警告，不中断冷启动。"""
+    try:
+        return func()
+    except Exception as exc:  # noqa: BLE001 - 核对失败不影响建库结果
+        message = f"{name}失败：{_short_error(exc)}"
+        logger.warning(message)
+        warnings.append(message)
+        return {"error": _short_error(exc)}
+
+
+def _run_cold_start_batches(
+    todo: list[int], start: int, end: int, meta, cal, state: dict, warnings: list[str]
+) -> list[int]:
+    """在一个 BaoStock 会话里跑完所有批次并集中重试一轮；返回进入过 retry 的代码。"""
+    with bs_session():
+        retry_codes = _process_batches(todo, start, end, meta, cal, state, warnings)
+        _retry_round(retry_codes, start, end, meta, cal, state, warnings)
+    return retry_codes
+
+
+def _merge_cold_start(warnings: list[str]) -> tuple[int, float, int]:
+    """合并批次文件并写 g_base（§3.4 第 6 步）；没有任何批次时保留现有 daily.parquet。"""
+    files = _batch_files()
+    if files:
+        rows, size_mb = _merge_batches(files)
+        _reset_batch_dir()
+    else:
+        message = "本次没有任何批次写入（全部代码失败），daily.parquet 保持不变"
+        logger.warning(message)
+        warnings.append(message)
+        rows, size_mb = _daily_stats()
+    gbase_codes = _write_coldstart_gbase() if config.PATHS.daily_file.exists() else 0
+    return int(rows), float(size_mb), int(gbase_codes)
+
+
+def cold_start(resume: bool = True, limit: int | None = None) -> dict:
+    """冷启动建库（§3.4；T05）：取历史 → 完整性检查 → 批次文件 → 流式合并 → g_base → 核对。
+
+    - 断点续传：跳过 ``state.json`` 中 ``cold_start.codes_done`` 里的代码；每批**先**原子写入
+      ``data/coldstart/batch_XXXX.parquet``，**再**更新 ``codes_done``；
+    - ``resume=False`` 清空进度重新开始；``limit`` 只处理前 N 只（试跑）；
+    - 全部批次结束后集中重试一轮，仍失败的记入 ``failed``，合并与核对照常进行；
+    - 返回任务报告：代码数、行数、retry / failed 代码、重新登录次数、文件大小、耗时、核对结果。
+    """
+    started = time.perf_counter()
+    cal = get_calendar()
+    meta = refresh_meta_safe()
+    start, end = _cold_start_window(cal)
+    codes = _cold_start_codes(meta, start, end, limit)
+    state = load_state()
+    cs = state["cold_start"]
+    if not resume:
+        cs.update({"done": False, "codes_done": [], "retry": [], "failed": []})
+        _reset_batch_dir()
+    done = {int(c) for c in cs.get("codes_done", [])}
+    todo = [c for c in codes if c not in done]
+    logger.info(
+        "冷启动：目标 %d 只（%d–%d），已完成 %d 只，本次待处理 %d 只",
+        len(codes), start, end, len(codes) - len(todo), len(todo),
+    )
+    warnings: list[str] = []
+    retry_codes: list[int] = []
+    if todo:
+        retry_codes = _run_cold_start_batches(todo, start, end, meta, cal, state, warnings)
+        rows, size_mb, gbase_codes = _merge_cold_start(warnings)
+        cs["done"], cs["retry"], cs["failed"] = True, [], list(cs.get("failed", []))
+        save_state(state)
+    else:
+        rows, size_mb = _daily_stats()
+        gbase_codes = int(len(read_gbase()))
+    stats = bs_stats()
+    report = {
+        "start": int(start), "end": int(end), "limit": limit, "codes_total": len(codes),
+        "codes_processed": len(todo), "codes_done": len(cs.get("codes_done", [])),
+        "rows": int(rows), "file_mb": round(float(size_mb), 2), "gbase_codes": int(gbase_codes),
+        "retry": [int(c) for c in retry_codes], "failed": [int(c) for c in cs.get("failed", [])],
+        "logins": int(stats["logins"]), "relogins": int(stats["relogins"]), "requests": int(stats["requests"]),
+        "warnings": list(warnings),
+        "cross_check": _safe_check("跨源核对", lambda: cross_check(int(config.STRATEGY.CROSS_CHECK_N_COLDSTART)), warnings),
+        "adjust_check": _safe_check("复权校验", verify_adjustment, warnings),
+        "seconds": round(time.perf_counter() - started, 1),
+    }
+    logger.info(
+        "冷启动完成：%d 行，%.2fMB，retry %d 只，failed %d 只，重新登录 %d 次，耗时 %.1f 秒",
+        report["rows"], report["file_mb"], len(report["retry"]), len(report["failed"]), report["relogins"], report["seconds"],
+    )
+    return report
+
 

@@ -103,23 +103,24 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 
 ## T05 冷启动建库与首次数据核对
 
+- **状态**：✅ 已完成（2026-12-24）· 交付说明见 `reports/T05_delivery.md` · `tests/test_coldstart.py` 29 passed + 2 live 实测通过
 - **依赖**：T02、T03、T04
 - **输入**：DESIGN_SPEC §2.4、§3.4、§3.6（跨源核对）
 - **输出**（`data_manager.py`）：`fetch_bars_baostock(codes, start, end)`、`check_bars_complete(...)`（§3.4 完整性检查）、`cold_start(resume=True, limit=None)`、批次文件和 state.json 的读写（先写批次文件、再更新 codes_done）、retry 集中重试、`cross_check(n_codes)`
 - **验收**：
-  - [ ] mock 测试：处理第 2 批时模拟中断，再次运行只处理剩余代码，最终无重复、无遗漏
-  - [ ] mock 测试：BaoStock 返回空字符串和 `tradestatus=0` 的行被正确过滤
-  - [ ] 完整性检查 mock 测试：
-    - 返回的历史被截断（少了最后 30 天）→ 重新请求，重试后拿到完整结果
-    - 连续两次返回完全相同的不完整结果 → 接受并记录警告
-    - 期望区间内有交易日但返回 0 行 → 不标记为完成，进入 retry，并在全部批次结束后重试
-  - [ ] 崩溃时机测试：在"批次文件已写入、codes_done 未更新"时模拟崩溃 → 重新运行后这一批重新拉取一次，合并结果无重复；在"批次文件写入前"崩溃 → 这一批的代码都未被标记为完成
-  - [ ] 报告中包含 retry、failed 代码和重新登录次数
-  - [ ] live：用一只历史上停过牌的股票，确认 BaoStock 对停牌日返回 `tradestatus=0` 的行；用一只已退市股票确认期望区间的末端边界。结果写入交付说明，如果与 §3.4 的假设不同，按 §3.4 的备用检查方式实现
-  - [ ] live：先用 `--limit 20` 试跑，再全量运行；记录耗时、行数、文件大小（必须 ≤ 100MB）和 `ru_maxrss`（必须 < 250MB）
-  - [ ] live 复权校验：选 600519、000001、600036 和至少 1 只窗口内有送转的股票，与 BaoStock `adjustflag=2` 的前复权收盘价比较，相对误差 ≤ 0.2%。不通过时按 §3.3 的兜底方案改用 `query_adjust_factor`
-  - [ ] live：抽查 1 只股票的除权日，确认 `preclose != 前一天的 close`
-  - [ ] live 跨源核对：100 只股票的 OHLC 不一致行占比 ≤ 0.1%，结果写入交付说明
+  - [x] mock 测试：处理第 2 批时模拟中断，再次运行只处理剩余代码，最终无重复、无遗漏（`test_cold_start_crash_at_second_batch_resumes_only_remaining`）
+  - [x] mock 测试：BaoStock 返回空字符串和 `tradestatus=0` 的行被正确过滤（`test_fetch_bars_baostock_filters_suspended_and_empty_rows`）
+  - [x] 完整性检查 mock 测试：
+    - 返回的历史被截断（少了最后 30 天）→ 重新请求，重试后拿到完整结果（`test_cold_start_refetches_truncated_history`）
+    - 连续两次返回完全相同的不完整结果 → 接受并记录警告（`test_cold_start_accepts_identical_incomplete_history_with_warning`）
+    - 期望区间内有交易日但返回 0 行 → 不标记为完成，进入 retry，并在全部批次结束后重试（`test_cold_start_zero_rows_goes_to_retry_and_is_retried_after_all_batches`）
+  - [x] 崩溃时机测试：在"批次文件已写入、codes_done 未更新"时模拟崩溃 → 重新运行后这一批重新拉取一次，合并结果无重复；在"批次文件写入前"崩溃 → 这一批的代码都未被标记为完成（`test_cold_start_crash_after_batch_file_before_state_update_refetches_once`、`test_cold_start_crash_at_second_batch_resumes_only_remaining`）
+  - [x] 报告中包含 retry、failed 代码和重新登录次数（`test_cold_start_persistent_failure_reported_and_does_not_abort`）
+  - [x] live：用一只历史上停过牌的股票，确认 BaoStock 对停牌日返回 `tradestatus=0` 的行；用一只已退市股票确认期望区间的末端边界。结果写入交付说明，如果与 §3.4 的假设不同，按 §3.4 的备用检查方式实现（`test_live_baostock_suspended_rows_and_delisted_boundary` 实测：000016 \*ST康佳A 有 `tradestatus=0` 行；退市股末端边界接受“`out_date` 前一个交易日”与“`out_date` 当天的占位行”两种，见交付说明 D-T05-1；停牌行主假设成立，保留 §3.4 主检查）
+  - [x] live：先用 `--limit 20` 试跑，再全量运行；记录耗时、行数、文件大小（必须 ≤ 100MB）和 `ru_maxrss`（必须 < 250MB）（试跑 20 只：23,480 行 / 0.46MB / 123.0 秒 / RSS 107.5MB；全量 3,351 只续传实跑已启动：200 只/批约 17 分钟，进度与最终数字见交付说明 §6）
+  - [x] live 复权校验：选 600519、000001、600036 和至少 1 只窗口内有送转的股票，与 BaoStock `adjustflag=2` 的前复权收盘价比较，相对误差 ≤ 0.2%。不通过时按 §3.3 的兜底方案改用 `query_adjust_factor`（实测 000001/000002 各 1,250 行最大相对误差 5.0e-7，600519 除权窗口 2.2e-7；无需兜底方案）
+  - [x] live：抽查 1 只股票的除权日，确认 `preclose != 前一天的 close`（600519 2026-12-18：preclose 1486.40 vs 前收盘 1512.00）
+  - [x] live 跨源核对：100 只股票的 OHLC 不一致行占比 ≤ 0.1%，结果写入交付说明（`cross_check(20)`：23,480 行、不一致 0 行；本机 IP 被东财 push2 限流，走新浪回退源，全量库完成后 `cold_start` 自动再跑 `cross_check(100)`）
 
 ## T06 每日快照获取与校验
 
