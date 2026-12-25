@@ -131,7 +131,7 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 - **验收**：
   - [x] 在任一交易日盘后录制一份真实快照，保存为 `tests/fixtures/snapshot_em.parquet`；基于它测试列映射、单位转换、主板筛选和停牌剔除（`test_normalize_snapshot_fixture_columns_units_and_filters`：5,583 行 → 主板有成交 3,184 只；**数据来源说明见交付说明 D-T06-1**：本机 IP 被东财 push2 限流，用同时段新浪快照按东财列布局重建）
   - [x] 注入"与上一日完全相同"的数据 → 抛出旧数据错误；行数只有 50% → 抛错；1 只股票 low > high → 该行被剔除并产生警告（`test_validate_snapshot_rejects_stale_data`、`test_validate_snapshot_rejects_insufficient_rows`、`test_validate_snapshot_drops_bad_row_with_warning`；另有剔除 > 1% 报错、ST/新股不检查涨跌幅）
-  - [ ] live：在东京服务器上实际调用成功，记录耗时和返回行数（`test_live_fetch_snapshot_em` 已写好，默认跳过；本机 IP 被东财限流未能在本机实测，待 T18 在东京服务器执行）
+  - [ ] live：在东京服务器上实际调用成功，记录耗时和返回行数（`test_live_fetch_snapshot_em` 已写好，默认跳过；2026-12-25 在东京服务器实测同样被东财 push2 限流：`Push2RateLimitError` 连续 4 次，见 `reports/SERVER.md` §6 —— 需按 T07A 改用数据源链）
 
 ## T07 每日增量更新
 
@@ -301,11 +301,11 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
   - [x] 同时启动两个进程 → 第二个进程立即退出（`test_file_lock_is_exclusive`、`test_second_instance_returns_immediately`）
   - [x] `catchup`：今天已推送 → 只执行每日抽检；已更新但未推送 → 重新扫描并推送；未更新 → 使用 BaoStock；抽检发现系统性问题且结果变化 → 发送更正推送，结果未变化 → 不发送（`test_catchup_*` 共 5 个）
   - [x] `backtest --robust` 生成 §4.10 列出的全部报告文件；内存估算超过 480MB 时拒绝运行（`test_backtest_robust_writes_all_report_files`、`test_backtest_refuses_when_memory_estimate_exceeds_limit`、`test_backtest_memory_estimate_matches_design_budget`）
-  - [ ] `daily --dry-run` 在真实库上完整运行并输出 markdown，耗时 < 2 分钟，`ru_maxrss` ≤ 400MB（已用真实库实测 `load_panel(400)` 1.7 秒 + `scan` 2.5 秒、RSS 385.5MB；但 `daily_update` 段依赖当天 2026-12-25 的数据源，本机 IP 被东财限流、当日数据未入库，待东京服务器验证）
+  - [ ] `daily --dry-run` 在真实库上完整运行并输出 markdown，耗时 < 2 分钟，`ru_maxrss` ≤ 400MB（东京服务器实测 2026-12-25：**在东财快照阶段失败**，`Push2RateLimitError` 连续 4 次，退出码 1、耗时 87.75 秒、RSS 174.7MB，库与 state 未改动；**说明东财 push2 对东京 IP 同样限流**，必须先做 T07A（附录 D，数据源链 + BaoStock 兜底）才能跑通 daily）
 
 ## T18 部署与端到端联调
 
-- **状态**：🟡 部署物已完成，服务器实测待执行（2026-12-25）· 交付说明见 `reports/T18_delivery.md` · `deploy/crontab.txt`、`deploy/vcp-daily.service`、`deploy/vcp-daily.timer`、`README.md` 已就绪；代码已同步到 `/opt/vcp`，服务器离线测试 530 passed
+- **状态**：🟡 部署物已完成；`docs/TEST-PLAN.md` §0 的 5 条启动检查已全部满足（2026-12-25：服务器时区改为 Asia/Tokyo、`data/` 就绪、crontab 已安装、离线测试 530 passed）· 交付说明见 `reports/T18_delivery.md` · 服务器实测待 T07A 之后执行（`daily --dry-run` 因东财 push2 对日本 IP 同样限流而失败，见 `reports/SERVER.md` §6）
 - **依赖**：T17
 - **输出**：`deploy/crontab.txt`（以及可选的 systemd 单元文件）、`README.md`（安装、冷启动、日常运维、回测、故障处理）
 - **验收**：
