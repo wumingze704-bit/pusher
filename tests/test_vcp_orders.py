@@ -14,6 +14,9 @@ from tests.helpers import make_panel
 SP = config.STRATEGY
 RP = config.RISK
 BP = config.BACKTEST
+# T11 的用例只验证漏斗 / 条件单 / 排序逻辑：合成面板只有 4 只股票（宽度 25%），
+# 真实闸门会判为「暂停」，与 T11 的固定「正常」约定无关，所以这两处关掉闸门（T13 接入）。
+SP_OFF = dataclasses.replace(SP, REGIME_ENABLED=False)
 CAP = 20000.0
 DATE = 20250102  # 2023-08-28 之后：印花税 0.05%、过户费 0.001%
 
@@ -281,7 +284,7 @@ def test_scan_single_candidate_funnel_and_fields():
     panel, names = _vcp_panel(n_vcp=1, n_dummy=3)
     t = panel.dates.size - 1
 
-    res = ve.scan(panel, t, SP, RP, CAP, names)
+    res = ve.scan(panel, t, SP_OFF, RP, CAP, names)
 
     assert res.date == int(panel.dates[t])
     assert res.next_date == 0  # 由调用方填写（vcp_engine 不读日历）
@@ -380,7 +383,7 @@ def test_scan_result_formats_with_notifier():
     import notifier as nf
 
     panel, names = _vcp_panel(n_vcp=1, n_dummy=3)
-    res = ve.scan(panel, panel.dates.size - 1, SP, RP, CAP, names)
+    res = ve.scan(panel, panel.dates.size - 1, SP_OFF, RP, CAP, names)
     rep = dm.UpdateReport(date=res.date, source="em", rows_added=4, n_stocks=4)
 
     summary, md = nf.format_daily(rep, res)

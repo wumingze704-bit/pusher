@@ -1,0 +1,17 @@
+# 可选：systemd timer 替代 crontab（DESIGN_SPEC §6.3）
+# 安装：
+#   sudo cp deploy/vcp-daily.service deploy/vcp-daily.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now vcp-daily.timer
+# 说明：trigger 时间按北京时间写（OnCalendar 支持时区后缀），Persistent=true 在宕机后补跑。
+[Unit]
+Description=VCP 收盘扫描 daily
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/vcp
+ExecStart=/opt/vcp/.venv/bin/python main.py daily
+StandardOutput=append:/opt/vcp/logs/cron.log
+StandardError=append:/opt/vcp/logs/cron.log
+User=ubuntu

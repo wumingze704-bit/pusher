@@ -22,7 +22,7 @@ import socket
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -3043,5 +3043,351 @@ def daily_update(today: int, source: str = "em", force: bool = False) -> UpdateR
         today, source, written, report.n_stocks, len(events), len(report.resumed), len(report.repaired), len(still_pending),
     )
     return report
+
+
+# ---------------------------------------------------------------------------
+# 每日抽检、周六全量对账（§3.6；T08）
+# ---------------------------------------------------------------------------
+
+_SAMPLE_MAX_MISMATCH: float = 0.05  # §3.6：抽检不一致比例 > 5% 视为系统性问题
+_VOLUME_TOL_ABS: int = 100  # §3.6：volume 差 ≤ max(100 股, 0.1%)
+_VOLUME_TOL_REL: float = 0.001
+_AMOUNT_TOL_REL: float = 0.005  # §3.6：amount 相对误差 ≤ 0.5%
+_CHECK_DETAIL_ROWS: int = 20  # 返回结果里明细最多列出的行数
+_DAY_COMPARE_COLUMNS: tuple[str, ...] = ("code", "date", "open", "high", "low", "close", "preclose", "volume", "amount")
+
+
+def _to_cents_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """标准列（元 / 股）→ 整数分 / 股 的 DataFrame（code,date,open,high,low,close,preclose,volume,amount）。"""
+    out = pd.DataFrame(
+        {
+            "code": pd.to_numeric(frame["code"], errors="coerce").to_numpy(np.int64),
+            "date": pd.to_numeric(frame["date"], errors="coerce").to_numpy(np.int64),
+        }
+    )
+    for name in ("open", "high", "low", "close", "preclose"):
+        out[name] = _to_cents(pd.to_numeric(frame[name], errors="coerce").to_numpy(np.float64))
+    out["volume"] = _round_half_up(pd.to_numeric(frame["volume"], errors="coerce").to_numpy(np.float64))
+    out["amount"] = _round_half_up(pd.to_numeric(frame["amount"], errors="coerce").to_numpy(np.float64))
+    return out
+
+
+def _ours_window(start: int, end: int) -> pd.DataFrame:
+    """读库中 ``[start, end]`` 的行（整数分 / 股）；没有数据时返回空表。"""
+    try:
+        table = read_daily(columns=list(_DAY_COMPARE_COLUMNS), date_from=int(start), date_to=int(end))
+    except DataSourceError:
+        return pd.DataFrame({name: pd.Series([], dtype="int64") for name in _DAY_COMPARE_COLUMNS})
+    frame = table.to_pandas().loc[:, list(_DAY_COMPARE_COLUMNS)]
+    return frame.astype({name: "int64" for name in _DAY_COMPARE_COLUMNS})
+
+
+def _row_diff_reason(merged: pd.DataFrame, both: np.ndarray) -> np.ndarray:
+    """逐行给出不一致原因（空字符串表示一致）。"""
+    reasons = np.full(len(merged), "", dtype=object)
+    reasons[merged["_merge"].to_numpy() == "right_only"] = "库中缺少该交易日"
+    reasons[merged["_merge"].to_numpy() == "left_only"] = "BaoStock 无此交易日"
+    for name in ("open", "high", "low", "close", "preclose"):
+        diff = both & (merged[name].to_numpy(np.float64) != merged[f"{name}_bs"].to_numpy(np.float64))
+        reasons[diff & (reasons == "")] = f"{name} 不一致"
+    volume = merged["volume"].to_numpy(np.float64)
+    volume_bs = merged["volume_bs"].to_numpy(np.float64)
+    tol = np.maximum(float(_VOLUME_TOL_ABS), np.abs(volume_bs) * _VOLUME_TOL_REL)
+    reasons[both & (np.abs(volume - volume_bs) > tol) & (reasons == "")] = "volume 不一致"
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rel = np.abs(merged["amount"].to_numpy(np.float64) - merged["amount_bs"].to_numpy(np.float64)) / np.abs(merged["amount_bs"].to_numpy(np.float64))
+    reasons[both & (rel > _AMOUNT_TOL_REL) & (reasons == "")] = "amount 不一致"
+    return reasons
+
+
+def _compare_day_rows(ours: pd.DataFrame, bao: pd.DataFrame) -> tuple[pd.DataFrame, list[dict]]:
+    """按 (code, date) 比较库中行与 BaoStock 行（§3.6）：返回 ``(带 mismatch/reason 列的合并表, 明细)``。"""
+    merged = ours.merge(bao, on=["code", "date"], how="outer", suffixes=("", "_bs"), indicator=True)
+    both = merged["_merge"].to_numpy() == "both"
+    reasons = _row_diff_reason(merged, both)
+    merged["reason"] = reasons
+    merged["mismatch"] = reasons != ""
+    details: list[dict] = []
+    for row in merged.loc[merged["mismatch"]].head(_CHECK_DETAIL_ROWS).itertuples(index=False):
+        record = row._asdict()
+        details.append(
+            {
+                "code": int(record["code"]),
+                "date": int(record["date"]),
+                "reason": str(record["reason"]),
+                "ours": {name: _num_or_none(record.get(name)) for name in ("open", "high", "low", "close", "volume", "amount")},
+                "baostock": {name: _num_or_none(record.get(f"{name}_bs")) for name in ("open", "high", "low", "close", "volume", "amount")},
+            }
+        )
+    return merged, details
+
+
+def _sample_codes(today: int, ex: list[int], resumed: list[int], meta: pd.DataFrame | None, cal: Calendar) -> list[int]:
+    """§3.6 抽样 = 当天除权 + 当天复牌 + 随机 ``SAMPLE_CHECK_N`` 只（随机种子 = 日期，同一天多次运行相同）。"""
+    codes = _active_codes(meta, int(today), int(today))
+    rng = np.random.default_rng(int(today))
+    size = min(int(config.STRATEGY.SAMPLE_CHECK_N), len(codes))
+    picked: set[int] = set()
+    if size > 0:
+        picks = rng.choice(np.asarray(codes, dtype=np.int64), size=size, replace=False)
+        picked.update(int(c) for c in picks)
+    picked.update(int(c) for c in ex)
+    picked.update(int(c) for c in resumed)
+    return sorted(picked)
+
+
+def _fetch_day_bars(codes: list[int], start: int, end: int | None = None) -> pd.DataFrame:
+    """用 BaoStock 拉取一批代码的日线（标准列）；失败抛 ``DataSourceError``。"""
+    with bs_session():
+        return fetch_bars_baostock(codes, int(start), int(end if end is not None else start))
+
+
+def _refetch_market_day(day: int, meta: pd.DataFrame | None, warnings: list[str]) -> int:
+    """系统性问题时用 BaoStock 重拉全市场当天的数据并覆盖入库（§3.6）；返回写入行数。"""
+    codes = _active_codes(meta, int(day), int(day))
+    frame = _fetch_day_bars(codes, int(day))
+    if len(frame) == 0:
+        warnings.append(f"重拉全市场 {day} 没有取到数据")
+        return 0
+    written = _merge_new_rows([normalize_bars(frame)])
+    message = f"已用 BaoStock 重拉全市场 {day}：{len(frame)} 只 / {written} 行"
+    warnings.append(message)
+    logger.warning(message)
+    return written
+
+
+def daily_sample_check(today: int, report: UpdateReport | None) -> dict:
+    """§3.6 每日抽检（catchup 内执行）。
+
+    - 抽样 = 当天除权 + 当天复牌 + 随机 200 只（随机种子 = 日期，同一天结果相同）；
+    - 用 BaoStock 拉取当天数据；当天数据未就绪（返回 0 行）时改查上一个交易日并记录日志；
+    - 比较 OHLC 与 preclose（必须完全相等）、volume（差 ≤ max(100 股, 0.1%)）、amount（相对误差 ≤ 0.5%）；
+    - 不一致的行以 BaoStock 为准覆盖；不一致比例 > 5% 视为系统性问题：重拉全市场当天数据。
+    """
+    today = int(today)
+    cal = get_calendar()
+    meta = _load_meta()
+    ex = [int(code) for code, _ in (report.ex_events if report else [])]
+    resumed = [int(code) for code in (report.resumed if report else [])]
+    sample = _sample_codes(today, ex, resumed, meta, cal)
+    warnings: list[str] = []
+    check_date = today
+    frame = _fetch_day_bars(sample, today)
+    if len(frame) == 0:
+        check_date = cal.prev_open(today)
+        logger.warning("BaoStock %d 数据未就绪，抽检改查上一个交易日 %d", today, check_date)
+        warnings.append(f"BaoStock {today} 数据未就绪，改查上一个交易日 {check_date}")
+        frame = _fetch_day_bars(sample, check_date)
+    ours = _ours_window(check_date, check_date)
+    ours = ours.loc[ours["code"].isin(sample)].reset_index(drop=True)
+    bao = _to_cents_frame(frame) if len(frame) else pd.DataFrame({name: pd.Series([], dtype="int64") for name in _DAY_COMPARE_COLUMNS})
+    merged, details = _compare_day_rows(ours, bao)
+    total = int(len(merged))
+    mismatch = int(merged["mismatch"].sum())
+    ratio = float(mismatch) / float(total) if total else 0.0
+    systemic = ratio > _SAMPLE_MAX_MISMATCH
+    replaced = _merge_new_rows([normalize_bars(frame)]) if mismatch and len(frame) else 0
+    if systemic:
+        message = f"每日抽检不一致比例 {ratio:.1%} > {_SAMPLE_MAX_MISMATCH:.0%}，判定为系统性问题，重拉全市场 {check_date} 数据"
+        logger.error(message)
+        warnings.append(message)
+        _refetch_market_day(check_date, meta, warnings)
+    logger.info(
+        "每日抽检（%d，检查日 %d）：抽样 %d 只、比较 %d 行，不一致 %d 行（%.2f%%），覆盖 %d 行%s",
+        today, check_date, len(sample), total, mismatch, ratio * 100.0, replaced, "，系统性问题" if systemic else "",
+    )
+    return {
+        "date": today,
+        "check_date": check_date,
+        "codes": len(sample),
+        "rows": total,
+        "mismatch_rows": mismatch,
+        "ratio": round(ratio, 6),
+        "systemic": bool(systemic),
+        "replaced": int(replaced),
+        "details": details,
+        "warnings": warnings,
+    }
+
+
+def _is_first_saturday(day: int) -> bool:
+    """``day`` 是否当月第一个周六（§3.6：每月第一个周六随 reconcile 执行跨源核对）。"""
+    current = datetime.strptime(str(int(day)), "%Y%m%d").date()
+    return current.weekday() == 5 and current.day <= 7
+
+
+def reconcile(days: int = 10) -> dict:
+    """§3.6 周六全量对账：全部股票用 BaoStock 拉最近 ``days`` 个交易日，与库中数据比较。
+
+    - 不一致的行以 BaoStock 为准覆盖，缺失的行补齐（库中多出的行不删除，记警告）；
+    - 每月第一个周六附带 ``cross_check(CROSS_CHECK_N)``，其他周六不执行跨源核对；
+    - 更新 ``state.last_reconcile_date`` 与 ``state.last_crosscheck_month``；
+    - 返回修正数、补齐数、跨源核对结果、文件大小等（供对账周报推送）。
+    """
+    today = _today()
+    cal = get_calendar()
+    meta = _load_meta()
+    end = today if cal.is_open(today) else cal.prev_open(today)
+    start = cal.nth_back(end, int(days) - 1)
+    codes = _active_codes(meta, start, end)
+    frame = _fetch_day_bars(codes, start, end)
+    if len(frame) == 0:
+        raise DataSourceError(f"对账窗口 {start}–{end} 没有从 BaoStock 取到数据")
+    bao = _to_cents_frame(frame)
+    merged, details = _compare_day_rows(_ours_window(start, end), bao)
+    indicator = merged["_merge"].to_numpy()
+    bad = merged["mismatch"].to_numpy()
+    fixed = int((bad & (indicator == "both")).sum())
+    filled = int((bad & (indicator == "right_only")).sum())
+    ours_only = int((bad & (indicator == "left_only")).sum())
+    warnings: list[str] = []
+    if ours_only:
+        warnings.append(f"库中有 {ours_only} 行 BaoStock 没有（未删除，请人工核对）")
+    written = _merge_new_rows([normalize_bars(frame)]) if (fixed or filled) else 0
+    state = load_state()
+    state["last_reconcile_date"] = today
+    cross = None
+    if _is_first_saturday(today):
+        cross = cross_check(int(config.STRATEGY.CROSS_CHECK_N))
+        state["last_crosscheck_month"] = str(today // 100)
+    save_state(state)
+    daily_path = config.PATHS.daily_file
+    size_mb = daily_path.stat().st_size / (1024.0 * 1024.0) if daily_path.exists() else 0.0
+    logger.info(
+        "全量对账（%d，窗口 %d–%d）：%d 只 / %d 行，修正 %d 行、补齐 %d 行、库中多出 %d 行%s",
+        today, start, end, len(codes), len(merged), fixed, filled, ours_only,
+        f"，跨源核对 ok={cross['ok']}" if cross else "",
+    )
+    return {
+        "date": today,
+        "window": [int(start), int(end)],
+        "codes": len(codes),
+        "rows": int(len(merged)),
+        "fixed": fixed,
+        "filled": filled,
+        "ours_only": ours_only,
+        "written": int(written),
+        "details": details,
+        "cross_check": cross,
+        "file_mb": round(size_mb, 2),
+        "warnings": warnings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# §4.6 次日除权检查（T16）
+# ---------------------------------------------------------------------------
+
+_EX_YEARS_BACK: int = 1  # 查询当年和上一年（§4.6）
+_EX_CASH_COLUMNS: tuple[str, ...] = ("dividCashPsBeforeTax", "cashPSBeforeTax", "dividCashPsAfterTax", "cashPSAfterTax")
+_EX_STOCK_COLUMNS: tuple[str, ...] = ("dividStocksPs", "bonusSharesPS", "dividReserveToStockPs")
+
+
+def _dividend_rows(code: int, years: list[int]) -> pd.DataFrame:
+    """查询一只股票的除权除息记录（当年 + 上一年）；失败抛 ``DataSourceError``。"""
+    frames: list[pd.DataFrame] = []
+    for year in years:
+        raw = bs_query("query_dividend_data", to_bs_code(int(code)), str(int(year)), yearType="operate")
+        if raw is not None and len(raw) > 0:
+            frames.append(raw)
+    if not frames:
+        return pd.DataFrame(columns=["dividOperateDate", *_EX_CASH_COLUMNS, *_EX_STOCK_COLUMNS])
+    return pd.concat(frames, ignore_index=True)
+
+
+def _ex_event_on(rows: pd.DataFrame, next_day: int) -> tuple[float, float] | None:
+    """找 ``dividOperateDate == next_day`` 的记录，返回 (每股现金红利, 每股送转比例)；没有返回 None。"""
+    if rows is None or len(rows) == 0 or "dividOperateDate" not in rows.columns:
+        return None
+    days = np.array([_parse_int_date(v) for v in rows["dividOperateDate"].tolist()], dtype=np.int64)
+    hit = rows.loc[days == int(next_day)]
+    if len(hit) == 0:
+        return None
+    cash = 0.0
+    for name in _EX_CASH_COLUMNS:
+        if name in hit.columns:
+            values = pd.to_numeric(hit[name], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+            if float(values.max()) > 0.0:
+                cash = float(values.max())
+                break
+    ratio = 0.0
+    for name in _EX_STOCK_COLUMNS:
+        if name in hit.columns:
+            values = pd.to_numeric(hit[name], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+            ratio += float(values.max())
+    return cash, ratio
+
+
+def _close_cents_on(code: int, day: int) -> int | None:
+    """读取某只股票某日的不复权收盘价（分）；读不到返回 None。"""
+    try:
+        table = read_daily(columns=["code", "date", "close"], date_from=int(day), date_to=int(day))
+    except DataSourceError:
+        return None
+    frame = table.to_pandas()
+    hit = frame.loc[pd.to_numeric(frame["code"], errors="coerce") == int(code)]
+    if len(hit) == 0:
+        return None
+    return int(pd.to_numeric(hit["close"], errors="coerce").iloc[0])
+
+
+def _note_plan(plan, note: str):
+    """在 ``OrderPlan.notes`` 里追加一条提示（返回副本）。"""
+    return replace(plan, notes=list(getattr(plan, "notes", None) or []) + [note])
+
+
+def annotate_next_day_ex(res, next_day: int):
+    """§4.6 次日除权检查：对候选股查询 ``query_dividend_data``，命中则换算条件单参数。
+
+    - 只对完整卡片的候选股（前 ``TOP_N`` 只）查询；查询失败时不做调整并标注「未能确认」，主流程不中断；
+    - 命中 ``dividOperateDate == next_day`` 时用 ``vcp_engine.apply_ex_adjust`` 换算触发价 / 限价 / 止损，
+      并重新计算涨停价与参考股数；``next_date`` 统一写成 ``next_day``。
+    """
+    import vcp_engine as ve
+
+    next_day = int(next_day)
+    candidates = list(getattr(res, "candidates", []) or [])
+    if not candidates:
+        return replace(res, next_date=next_day)
+    years = [next_day // 10000, next_day // 10000 - _EX_YEARS_BACK]
+    top_n = int(config.RISK.TOP_N)
+    regime_mult = float(getattr(getattr(res, "regime", None), "mult", 1.0) or 1.0)
+    updated = []
+    unknown = False
+    for idx, cand in enumerate(candidates):
+        if idx >= top_n:
+            updated.append(cand)
+            continue
+        if unknown:
+            updated.append(replace(cand, plan=_note_plan(cand.plan, ve.EX_NOTE_UNKNOWN)))
+            continue
+        try:
+            event = _ex_event_on(_dividend_rows(int(cand.code), years), next_day)
+        except Exception as exc:  # noqa: BLE001 - 查询失败只提示，不中断主流程
+            unknown = True
+            logger.warning("查询 %06d 的除权数据失败：%s", int(cand.code), _short_error(exc))
+            updated.append(replace(cand, plan=_note_plan(cand.plan, ve.EX_NOTE_UNKNOWN)))
+            continue
+        if event is None or (event[0] <= 0.0 and event[1] <= 0.0):
+            updated.append(cand)
+            continue
+        close_cents = _close_cents_on(int(cand.code), int(res.date))
+        if close_cents is None:
+            updated.append(replace(cand, plan=_note_plan(cand.plan, ve.EX_NOTE_UNKNOWN)))
+            continue
+        try:
+            plan = ve.apply_ex_adjust(
+                cand.plan, close_cents, event[0], event[1], config.RISK, config.BACKTEST,
+                int(res.date), float(config.CAPITAL), regime_mult,
+            )
+        except ValueError as exc:
+            logger.warning("%06d 的除权换算失败：%s", int(cand.code), _short_error(exc))
+            plan = _note_plan(cand.plan, ve.EX_NOTE_UNKNOWN)
+        updated.append(replace(cand, plan=plan))
+    compact = [
+        (c.code, c.name, c.plan.trigger, c.plan.stop)
+        for c in updated[top_n : top_n + int(config.RISK.COMPACT_N)]
+    ]
+    return replace(res, next_date=next_day, candidates=updated, compact_list=compact)
 
 

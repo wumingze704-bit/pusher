@@ -152,6 +152,97 @@ def random_walk_panel(
     return make_panel(close, codes=codes, volume=volume)
 
 
+# ---------------------------------------------------------------------------
+# T12–T14 共用：错开日期的 VCP 形态面板（可以产生多笔可成交的信号）
+# ---------------------------------------------------------------------------
+
+_VCP_PREFIX_LEN = 190
+_VCP_LEGS: tuple[tuple[int, int, float, float], ...] = (
+    (0, 40, 8.0, 20.00),
+    (40, 55, 20.00, 15.00),
+    (55, 70, 15.00, 19.50),
+    (70, 85, 19.50, 17.16),
+    (85, 100, 17.16, 19.05),
+    (100, 115, 19.05, 19.05 * 0.95),
+    (115, 130, 19.05 * 0.95, 18.85),
+    (130, 149, 18.85, 18.75),
+)
+
+
+def vcp_block(prefix_start: float = 4.0) -> np.ndarray:
+    """340 根：190 根上升前缀（``prefix_start`` → 8.0）+ 150 根 VCP 窗口（25% → 12% → 5%）。"""
+    window = np.empty(150, dtype=np.float64)
+    for start, end, p0, p1 in _VCP_LEGS:
+        window[start : end + 1] = np.linspace(p0, p1, end - start + 1)
+    return np.concatenate([np.linspace(prefix_start, 8.0, _VCP_PREFIX_LEN), window])
+
+
+def staggered_vcp_panel(
+    n_vcp: int = 4,
+    n_dummy: int = 4,
+    spacing: int = 150,
+    tail: int = 60,
+    breakout: float = 1.32,
+    listed_days: int = 300,
+    n_pool: int = 2,
+):
+    """``n_vcp`` 只 VCP 形态股（各自的形态结束点错开 ``spacing`` 根）+ ``n_dummy`` 只下跌股
+    + ``n_pool`` 只稳定上涨股（通过趋势 / 流动性 / 干净，但没有 VCP 形态，供随机入场对照取样）。
+
+    形态结束后的走势：先跳空放量突破（触发条件单），再涨到 ``breakout`` 倍枢轴后回落（由移动止盈 /
+    止损离场），因此回测能看到多笔成交、离场与费用。返回 ``(panel, names)``。
+    """
+    block_len = _VCP_PREFIX_LEN + 150
+    base_end = block_len - 1
+    length = base_end + max(n_vcp - 1, 0) * spacing + tail + 1
+    columns, volumes, spreads = [], [], []
+    for k in range(n_vcp):
+        end = base_end + k * spacing
+        start_price = 4.0 - 0.05 * k
+        series = np.empty(length, dtype=np.float64)
+        head = end - block_len + 1
+        if head > 0:
+            # 形态之前先下跌（相对强度低），避免自己的形态还没形成时就被其它股票抢走 RS 排名
+            series[:head] = np.linspace(start_price * 1.6, start_price, head)
+        block = vcp_block(start_price)
+        series[head : end + 1] = block
+        rise = block[-1] * breakout
+        n_rise = min(20, max(tail - 5, 2))
+        series[end + 1] = block[-1] * 1.04  # 跳空突破 → 触发条件单
+        series[end + 2 : end + 1 + n_rise] = np.linspace(block[-1] * 1.04, rise, n_rise - 1)
+        remain = length - (end + 1 + n_rise)
+        if remain > 0:
+            series[end + 1 + n_rise :] = np.linspace(rise, rise * 0.78, remain)
+        vol = np.full(length, 4e6)
+        vol[end - 49 : end - 33] = 3e6  # 最后一次收缩区间缩量
+        vol[end - 4 : end + 1] = 2.2e6
+        vol[end + 1] = 8e6  # 突破日放量
+        spread = np.full(length, 0.005)
+        spread[end - 9 : end + 1] = 0.0005
+        columns.append(series)
+        volumes.append(vol)
+        spreads.append(spread)
+    for i in range(n_pool):
+        # 稳定上涨的股票：通过趋势 / 流动性 / 干净，但没有 VCP 形态（随机入场对照的取样池）
+        columns.append((5.0 + 0.5 * i) * np.exp(0.003 * np.arange(length)))
+        volumes.append(np.full(length, 4e6))
+        spreads.append(np.full(length, 0.005))
+    for i in range(n_dummy):
+        columns.append(np.linspace(10.0, 9.4 - 0.1 * i, length))
+        volumes.append(np.full(length, 4e6))
+        spreads.append(np.full(length, 0.005))
+    close = np.column_stack(columns)
+    volume = np.column_stack(volumes)
+    spread = np.column_stack(spreads)
+    prev = np.vstack([close[:1], close[:-1]])
+    high = np.maximum(prev, close) * (1.0 + spread)
+    low = np.minimum(prev, close) * (1.0 - spread)
+    codes = [600000 + i for i in range(close.shape[1])]
+    names = {code: f"股票{i:02d}" for i, code in enumerate(codes)}
+    panel = make_panel(close, codes=codes, volume=volume, high=high, low=low, listed_days=listed_days)
+    return panel, names
+
+
 def truncate_panel(panel: dm.Panel, t: int) -> dm.Panel:
     """截断到前 ``t + 1`` 行（R6 截断不变性测试用）。"""
     if not 0 <= t < panel.dates.size:

@@ -1,0 +1,11 @@
+# 可选：systemd timer（与 deploy/crontab.txt 二选一）
+[Unit]
+Description=VCP 收盘扫描 daily（北京时间 16:30，周一至周五）
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 16:30:00 Asia/Shanghai
+Persistent=true
+Unit=vcp-daily.service
+
+[Install]
+WantedBy=timers.target

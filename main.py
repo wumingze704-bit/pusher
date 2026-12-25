@@ -1,0 +1,532 @@
+"""CLI 调度入口（DESIGN_SPEC §6、§7；T17）。
+
+子命令：``init`` / ``daily`` / ``catchup`` / ``reconcile`` / ``backtest`` / ``notify-test``。
+- 文件锁（非阻塞）：拿不到锁的第二个进程立即退出；
+- 日志：``logs/app.log``（RotatingFileHandler 5MB × 3）+ 控制台；
+- 全局异常：记录日志并用 ``notifier.send_alert`` 告警；数据更新失败时禁止扫描和推送（§6.2 硬规则）；
+- 日期一律按 ``Asia/Shanghai`` 计算（§7：禁止使用 ``date.today()``）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import logging.handlers
+import os
+import sys
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import config
+import data_manager as dm
+import notifier as nt
+import vcp_engine as ve
+
+logger = logging.getLogger("main")
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+LOG_FILE_NAME = "app.log"
+LOG_MAX_BYTES = 5 * 1024 * 1024  # §2.2：日志 5MB × 3 轮转
+LOG_BACKUPS = 3
+_BT_BYTES_PER_CELL = 100.0  # §3.8：1,250 × 3,400 的面板回测约 430MB
+_BT_FIXED_MB = 40.0  # pandas / 报告等固定开销
+
+
+# ---------------------------------------------------------------------------
+# 时间、日志与文件锁
+# ---------------------------------------------------------------------------
+
+
+def _now() -> datetime:
+    """当前时间（带时区，测试可替换）。"""
+    return datetime.now(timezone.utc).astimezone(ZoneInfo(config.TZ))
+
+
+def _beijing(now: datetime) -> datetime:
+    """把任意时区的时间换算成北京时间（naive 时间按北京时间处理）。"""
+    tz = ZoneInfo(config.TZ)
+    return now.replace(tzinfo=tz) if now.tzinfo is None else now.astimezone(tz)
+
+
+def _today(now: datetime | None = None) -> int:
+    """北京时间的日期（int yyyymmdd）。"""
+    return int(_beijing(now or _now()).strftime("%Y%m%d"))
+
+
+def setup_logging(level: int = logging.INFO) -> None:
+    """配置根日志：控制台 + ``logs/app.log``（5MB × 3 轮转）；重复调用不会重复加 handler。"""
+    log_dir = Path(config.PATHS.log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    root = logging.getLogger()
+    root.setLevel(level)
+    if any(getattr(handler, "_vcp_handler", False) for handler in root.handlers):
+        return
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    file_handler = logging.handlers.RotatingFileHandler(
+        log_dir / LOG_FILE_NAME, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8"
+    )
+    file_handler.setFormatter(formatter)
+    file_handler._vcp_handler = True  # type: ignore[attr-defined]
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+    stream_handler._vcp_handler = True  # type: ignore[attr-defined]
+    root.addHandler(file_handler)
+    root.addHandler(stream_handler)
+
+
+class FileLock:
+    """非阻塞文件锁：POSIX 用 ``fcntl.flock``，Windows 用 ``msvcrt.locking``（§6.2、§7）。"""
+
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path)
+        self._handle = None
+
+    def acquire(self) -> bool:
+        """尝试拿锁；已被其他进程占用时立即返回 False。"""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(self.path, "a+b")
+        try:
+            if self.path.stat().st_size == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return False
+        self._handle = handle
+        return True
+
+    def release(self) -> None:
+        """释放锁（幂等）。"""
+        if self._handle is None:
+            return
+        try:
+            self._handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(self._handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
+        except OSError:  # pragma: no cover - 释放失败无需处理
+            pass
+        finally:
+            self._handle.close()
+            self._handle = None
+
+
+def _with_lock(func, args) -> int:
+    """在文件锁保护下执行 ``func(args)``；拿不到锁时记录日志并退出。"""
+    lock = FileLock(config.PATHS.lock_file)
+    if not lock.acquire():
+        logger.warning("另一个任务正在运行（锁文件 %s），本进程退出", config.PATHS.lock_file)
+        return EXIT_OK
+    try:
+        return int(func(args))
+    finally:
+        lock.release()
+
+
+# ---------------------------------------------------------------------------
+# 扫描与推送辅助
+# ---------------------------------------------------------------------------
+
+
+def scan_digest(res) -> str:
+    """候选股与价格（整数分）的摘要，用来判断是否需要发送更正推送（§3.6）。"""
+    parts = []
+    for cand in getattr(res, "candidates", None) or []:
+        plan = cand.plan
+        parts.append(
+            f"{int(cand.code)}:{int(round(float(plan.trigger) * 100))}:{int(round(float(plan.buy_limit) * 100))}"
+            f":{int(round(float(plan.stop) * 100))}:{int(plan.ref_shares)}"
+        )
+    regime = getattr(res, "regime", None)
+    head = f"{int(getattr(res, 'date', 0) or 0)}:{(float(getattr(regime, 'mult', 1.0)) if regime else 1.0):.2f}"
+    return hashlib.sha256((head + "|" + ";".join(parts)).encode("utf-8")).hexdigest()[:16]
+
+
+def load_names() -> dict[int, str]:
+    """从 meta 读取股票名称；读取失败返回空字典（不影响主流程）。"""
+    try:
+        meta = dm._load_meta()
+    except Exception:  # noqa: BLE001 - 名称只用于展示
+        logger.warning("读取股票名称失败，推送中的名称为空")
+        return {}
+    if meta is None or len(meta) == 0:
+        return {}
+    return {int(code): str(name) for code, name in zip(meta["code"], meta["name"])}
+
+
+def run_scan(today: int):
+    """实盘扫描：加载面板 → ``vcp_engine.scan`` → 次日除权检查（§6.2）。"""
+    panel = dm.load_panel(n_bars=int(config.STRATEGY.LIVE_LOAD_BARS), end_date=int(today))
+    if int(panel.dates[-1]) != int(today):
+        raise dm.DataIntegrityError(f"面板最新交易日 {int(panel.dates[-1])} 不是今天 {int(today)}")
+    res = ve.scan(
+        panel, int(panel.dates.size) - 1, config.STRATEGY, config.RISK, float(config.CAPITAL), load_names()
+    )
+    next_day = int(dm.get_calendar().next_open(int(today)))
+    try:
+        res = dm.annotate_next_day_ex(res, next_day)
+    except Exception as exc:  # noqa: BLE001 - 除权检查失败不阻塞推送
+        logger.exception("次日除权检查失败：%s", exc)
+        res = replace(res, next_date=next_day)
+    return res
+
+
+def _record_push(today: int, digest: str) -> None:
+    """记录已推送日期与摘要（幂等与更正判断依赖它，§3.2）。"""
+    state = dm.load_state()
+    state["last_push_date"] = int(today)
+    state["last_push_digest"] = str(digest)
+    dm.save_state(state)
+
+
+# ---------------------------------------------------------------------------
+# 子命令
+# ---------------------------------------------------------------------------
+
+
+def cmd_init(args) -> int:
+    """冷启动建库（§3.4）：``--resume`` 续传、``--limit`` 少量股票试跑。"""
+    try:
+        report = dm.cold_start(resume=bool(getattr(args, "resume", True)), limit=getattr(args, "limit", None))
+    except Exception as exc:  # noqa: BLE001 - 全局异常告警
+        logger.exception("init 失败")
+        nt.send_alert("init", exc)
+        return EXIT_ERROR
+    summary = {
+        "codes": report.get("codes"),
+        "rows": report.get("rows"),
+        "failed": report.get("failed"),
+        "retry": report.get("retry"),
+        "relogins": report.get("relogins"),
+        "file_mb": report.get("file_mb"),
+        "seconds": report.get("seconds"),
+        "done": report.get("done"),
+    }
+    print(json.dumps(summary, ensure_ascii=False, default=str))
+    return EXIT_OK
+
+
+def cmd_daily(args) -> int:
+    """主任务（§6.2）：交易日校验 → 更新时间 → 扫描 → 推送；失败只告警、不推送候选股。"""
+    today = _today()
+    stage = "time"
+    try:
+        bj = _beijing(_now())
+        cal = dm.get_calendar()
+        if not cal.is_open(today):
+            logger.info("%d 非交易日，退出", today)
+            return EXIT_OK
+        if not bool(getattr(args, "force", False)) and bj.strftime("%H:%M") < str(config.RUN_NOT_BEFORE):
+            logger.info("北京时间 %s 早于 %s，退出（未加 --force）", bj.strftime("%H:%M"), config.RUN_NOT_BEFORE)
+            return EXIT_OK
+        state = dm.load_state()
+        if not state.get("cold_start", {}).get("done", False):
+            logger.error("冷启动未完成（state.cold_start.done=false），daily 退出")
+            nt.send_alert("update", dm.DataIntegrityError("冷启动未完成，拒绝执行 daily"))
+            return EXIT_ERROR
+        stage = "update"
+        dm.refresh_meta_safe()
+        rep = dm.daily_update(today, force=bool(getattr(args, "force", False)))
+        stage = "scan"
+        res = run_scan(today)
+        stage = "push"
+        if bool(getattr(args, "dry_run", False)):
+            _, md = nt.format_daily(rep, res)
+            print(md)  # CLI 最终输出（约定允许 print）
+            return EXIT_OK
+        if not nt.send_daily(rep, res):
+            return EXIT_ERROR
+        _record_push(today, scan_digest(res))
+        return EXIT_OK
+    except Exception as exc:  # noqa: BLE001 - 全局异常告警
+        logger.exception("daily 失败（阶段 %s）", stage)
+        nt.send_alert(stage, exc)
+        return EXIT_ERROR
+
+
+def cmd_catchup(args) -> int:
+    """补跑与每日抽检（§3.6）：未更新 → BaoStock 补跑并推送；未推送 → 重扫推送；抽检有系统性问题时更正。"""
+    today = _today()
+    stage = "update"
+    rep = None
+    res = None
+    try:
+        cal = dm.get_calendar()
+        if not cal.is_open(today):
+            logger.info("%d 非交易日，退出", today)
+            return EXIT_OK
+        state = dm.load_state()
+        if not state.get("cold_start", {}).get("done", False):
+            logger.error("冷启动未完成，catchup 退出")
+            return EXIT_ERROR
+        if int(state.get("last_update_date") or 0) != today:
+            dm.refresh_meta_safe()
+            rep = dm.daily_update(today, source="bs")
+            stage = "scan"
+            res = run_scan(today)
+            stage = "push"
+            if not nt.send_daily(rep, res):
+                return EXIT_ERROR
+            _record_push(today, scan_digest(res))
+        elif int(state.get("last_push_date") or 0) != today:
+            stage = "scan"
+            res = run_scan(today)
+            rep = dm.UpdateReport(date=today, source=str(state.get("last_source") or "em"))
+            stage = "push"
+            if not nt.send_daily(rep, res):
+                return EXIT_ERROR
+            _record_push(today, scan_digest(res))
+        stage = "check"
+        check = dm.daily_sample_check(today, rep)
+        if check.get("systemic"):
+            fresh = run_scan(today)
+            state = dm.load_state()
+            digest = scan_digest(fresh)
+            if digest != str(state.get("last_push_digest") or ""):
+                reason = "每日抽检发现数据不一致，已用 BaoStock 重拉当天数据并重新扫描"
+                nt.send_correction(rep, fresh, reason)
+                _record_push(today, digest)
+            else:
+                logger.info("抽检发现系统性问题，但重新扫描后结果未变化，不发送更正推送")
+        return EXIT_OK
+    except Exception as exc:  # noqa: BLE001 - 全局异常告警
+        logger.exception("catchup 失败（阶段 %s）", stage)
+        nt.send_alert(stage, exc)
+        return EXIT_ERROR
+
+
+def format_reconcile(result: dict) -> str:
+    """对账周报（§5）：修正数、补齐数、跨源核对结果（当月执行时）、文件大小。"""
+    lines = [
+        f"## 对账周报 {result['date']}",
+        "",
+        f"- 窗口：{result['window'][0]} – {result['window'][1]}（{result['codes']} 只 / {result['rows']} 行）",
+        f"- 修正 {result['fixed']} 行、补齐 {result['filled']} 行、库中多出 {result['ours_only']} 行",
+        f"- 数据文件 {result['file_mb']} MB",
+    ]
+    cross = result.get("cross_check")
+    if cross:
+        ratio = float(cross.get("mismatch_ratio", 0.0) or 0.0)
+        lines.append(
+            f"- 跨源核对：{cross.get('n_codes')} 只，不一致 {cross.get('mismatch_rows')} 行"
+            f"（{ratio * 100:.2f}%），ok={cross.get('ok')}"
+        )
+    for item in result.get("warnings") or []:
+        lines.append(f"- ⚠ {item}")
+    return "\n".join(lines)
+
+
+def cmd_reconcile(args) -> int:
+    """周六全量对账（§3.6）并推送对账周报。"""
+    try:
+        result = dm.reconcile()
+    except Exception as exc:  # noqa: BLE001 - 全局异常告警
+        logger.exception("reconcile 失败")
+        nt.send_alert("reconcile", exc)
+        return EXIT_ERROR
+    nt.send_report(f"对账周报 {result['date']}", format_reconcile(result))
+    return EXIT_OK
+
+
+def estimate_backtest_mb(n_codes: int, n_bars: int) -> float:
+    """回测内存估算（§3.8）：面板单元数 × 系数 + 固定开销（MB）。"""
+    cells = float(max(int(n_codes), 0)) * float(max(int(n_bars), 0))
+    return round(cells * _BT_BYTES_PER_CELL / (1024.0 * 1024.0) + _BT_FIXED_MB, 1)
+
+
+def _trading_days_between(start: int, end: int) -> int:
+    """交易日历中 ``[start, end)`` 的交易日数。"""
+    cal = dm.get_calendar()
+    return sum(1 for day in cal.dates if int(start) <= int(day) < int(end))
+
+
+def _json_default(value):
+    """``json.dumps`` 的兜底：numpy 标量转 Python 标量，其余转字符串。"""
+    if hasattr(value, "item"):
+        try:
+            return value.item()
+        except Exception:  # noqa: BLE001
+            pass
+    return str(value)
+
+
+def _write_backtest_report(res) -> Path:
+    """写回测报告目录 ``reports/bt_<时间>/``（§4.10 的 8 个文件）。"""
+    stamp = _beijing(_now()).strftime("%Y%m%d_%H%M%S")
+    out = Path(config.PATHS.report_dir) / f"bt_{stamp}"
+    out.mkdir(parents=True, exist_ok=True)
+    dump = {"ensure_ascii": False, "indent": 2, "default": _json_default}
+    (out / "summary.json").write_text(json.dumps(res.summary, **dump), encoding="utf-8")
+    (out / "audit.json").write_text(json.dumps(res.audit or {}, **dump), encoding="utf-8")
+    for name, frame in (
+        ("trades.csv", res.trades),
+        ("equity.csv", res.equity),
+        ("signals.csv", res.signals),
+        ("shadow.csv", res.shadow),
+        ("regime.csv", res.regime),
+    ):
+        frame.to_csv(out / name, index=False, encoding="utf-8-sig")
+    if res.robustness is not None:
+        (out / "robustness.md").write_text(ve.robustness_md(res.robustness), encoding="utf-8")
+        (out / "robustness.json").write_text(json.dumps(res.robustness, **dump), encoding="utf-8")
+    return out
+
+
+def backtest_md(res) -> str:
+    """回测摘要（推送用，§5 的 send_report 内容）。"""
+    s = res.summary
+    lines = [
+        f"## 回测摘要 {s.get('start')} – {s.get('end')}",
+        "",
+        f"- 交易 {s.get('n_trades')} 笔 · 胜率 {float(s.get('win_rate', 0.0)) * 100:.1f}% · 期望 R "
+        f"{float(s.get('expectancy_r', 0.0)):.2f} · Profit Factor {float(s.get('profit_factor', 0.0)):.2f}",
+        f"- 总收益 {float(s.get('total_return', 0.0)) * 100:.2f}% · 年化 {float(s.get('annual_return', 0.0)) * 100:.2f}% · "
+        f"最大回撤 {float(s.get('max_drawdown', 0.0)) * 100:.2f}%",
+        f"- 总费用 {float(s.get('total_fees', 0.0)):.0f} 元（占盈亏 {float(s.get('fee_to_pnl_ratio', 0.0)) * 100:.1f}%）",
+        f"- 信号 {s.get('n_signals')} 个（已成交 {s.get('n_signals_filled')} 个）· 跳过 {s.get('skipped_total')} 个",
+        f"- 审计：{'通过' if (res.audit or {}).get('ok') else '未执行'}",
+    ]
+    if res.robustness is not None:
+        lines.append("")
+        lines.append("### 稳健性检验结论")
+        lines += [f"- {text}" for text in res.robustness.get("conclusions", [])]
+    return "\n".join(lines)
+
+
+def cmd_backtest(args) -> int:
+    """回测（§4.10 / §4.11 / §4.12）：内存估算 → backtest → 审计 → 写报告 → 可选稳健性检验与推送。"""
+    stage = "backtest"
+    try:
+        start, end = int(args.start), int(args.end)
+        if end <= start:
+            logger.error("回测区间非法：%s–%s", start, end)
+            return EXIT_ERROR
+        meta = dm._load_meta()
+        n_codes = int(len(meta)) if meta is not None else 0
+        n_bars = _trading_days_between(start, end)
+        estimate = estimate_backtest_mb(n_codes, n_bars)
+        limit = float(config.BACKTEST.MAX_BT_MEM_MB)
+        if estimate > limit:
+            message = f"回测内存估算 {estimate:.1f}MB 超过上限 {limit:.0f}MB，拒绝运行（请缩短区间）"
+            logger.error("%s", message)
+            print(message)
+            return EXIT_ERROR
+        logger.info("回测内存估算 %.1fMB（%d 只 × %d 个交易日）", estimate, n_codes, n_bars)
+        panel = dm.load_panel(n_bars=int(config.STRATEGY.RETENTION_BARS), end_date=end)
+        res = ve.backtest(
+            panel, start, end, config.STRATEGY, config.RISK, config.BACKTEST, float(config.CAPITAL),
+            regime_on=not bool(getattr(args, "no_regime", False)),
+        )
+        res.audit = ve.audit_trades(res, panel, config.STRATEGY, config.RISK, config.BACKTEST)
+        if bool(getattr(args, "robust", False)):
+            stage = "robust"
+            res.robustness = ve.robustness(
+                panel, start, end, config.STRATEGY, config.RISK, config.BACKTEST, float(config.CAPITAL)
+            )
+        stage = "report"
+        out = _write_backtest_report(res)
+        if bool(getattr(args, "push", False)):
+            nt.send_report(f"回测摘要 {res.summary.get('start')}–{res.summary.get('end')}", backtest_md(res))
+        print(
+            f"回测完成：{res.summary.get('n_trades')} 笔交易，总收益 "
+            f"{float(res.summary.get('total_return', 0.0)) * 100:.2f}%，最大回撤 "
+            f"{float(res.summary.get('max_drawdown', 0.0)) * 100:.2f}%，报告目录 {out}"
+        )
+        return EXIT_OK
+    except ve.AuditError as exc:
+        logger.exception("回测审计未通过：%s", exc)
+        nt.send_alert("audit", exc)
+        return EXIT_ERROR
+    except Exception as exc:  # noqa: BLE001 - 全局异常告警
+        logger.exception("backtest 失败（阶段 %s）", stage)
+        nt.send_alert(stage, exc)
+        return EXIT_ERROR
+
+
+def cmd_notify_test(args) -> int:
+    """发送一条测试消息（§6.1）；返回是否成功。"""
+    ok = nt.send_markdown(
+        "VCP 测试消息",
+        f"## VCP 通知测试\n\n发送时间：{_beijing(_now()).strftime('%Y-%m-%d %H:%M:%S')}（北京时间）\n\n"
+        "这是一条测试消息，收到即表示推送链路正常。",
+    )
+    print("notify-test: " + ("ok" if ok else "failed"))
+    return EXIT_OK if ok else EXIT_ERROR
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """构建 CLI 解析器（§6.1）。"""
+    parser = argparse.ArgumentParser(prog="main.py", description="A 股主板 VCP 收盘选股 + 条件单推送系统")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="冷启动建库")
+    p_init.add_argument("--resume", action="store_true", default=True, help="断点续传（默认）")
+    p_init.add_argument("--no-resume", dest="resume", action="store_false", help="从头重新建库")
+    p_init.add_argument("--limit", type=int, default=None, help="只处理前 N 只股票（试跑）")
+    p_init.set_defaults(func=cmd_init)
+
+    p_daily = sub.add_parser("daily", help="每个交易日收盘后的主任务")
+    p_daily.add_argument("--force", action="store_true", help="忽略 15:30 之前的时间限制并强制更新")
+    p_daily.add_argument("--dry-run", action="store_true", help="只打印报告，不推送")
+    p_daily.set_defaults(func=cmd_daily)
+
+    p_catchup = sub.add_parser("catchup", help="补跑 + 每日抽检")
+    p_catchup.set_defaults(func=cmd_catchup)
+
+    p_reconcile = sub.add_parser("reconcile", help="周六全量对账")
+    p_reconcile.set_defaults(func=cmd_reconcile)
+
+    p_bt = sub.add_parser("backtest", help="回测")
+    p_bt.add_argument("--start", type=int, required=True, help="起始日期 yyyymmdd（含）")
+    p_bt.add_argument("--end", type=int, required=True, help="结束日期 yyyymmdd（不含）")
+    p_bt.add_argument("--robust", action="store_true", help="运行稳健性检验（§4.12）")
+    p_bt.add_argument("--no-regime", action="store_true", help="关闭市场风险闸门")
+    p_bt.add_argument("--push", action="store_true", help="推送回测摘要")
+    p_bt.set_defaults(func=cmd_backtest)
+
+    p_notify = sub.add_parser("notify-test", help="发送测试消息")
+    p_notify.set_defaults(func=cmd_notify_test)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：解析参数 → 配置日志 → 参数校验 → 拿锁执行子命令。"""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    setup_logging()
+    try:
+        config.validate()
+    except config.ConfigError as exc:
+        logger.error("配置校验失败：%s", exc)
+        return EXIT_ERROR
+    if args.command == "notify-test":
+        return int(args.func(args))
+    return _with_lock(args.func, args)
+
+
+if __name__ == "__main__":  # pragma: no cover - CLI 入口
+    sys.exit(main())

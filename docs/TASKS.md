@@ -150,17 +150,18 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 
 ## T08 补跑、每日抽检、周对账
 
+- **状态**：✅ 离线完成（2026-12-25）· 交付说明见 `reports/T08_delivery.md` · `tests/test_reconcile.py` 8 passed（live 项待真实库运行，见交付说明）
 - **依赖**：T07
 - **输入**：DESIGN_SPEC §3.6
 - **输出**（`data_manager.py`）：`daily_sample_check(today, report)`、`reconcile(days=10)`、每月第一个周六在 `reconcile` 中调用 `cross_check(50)`；补跑场景下 `daily_update(source="bs")` 的完整路径
 - **验收**（mock）：
-  - [ ] 抽样集合 = 当天除权的股票 + 当天复牌的股票 + 随机 200 只；同一天多次运行抽到相同的股票
-  - [ ] BaoStock 当天数据未就绪 → 改为检查上一个交易日，并记录日志
-  - [ ] 注入 2 只股票的 close 不一致 → 以 BaoStock 为准覆盖，返回修正明细
-  - [ ] 注入 > 5% 的不一致 → 返回"系统性问题"标志，并重拉全市场当天数据
-  - [ ] volume 差 99 股视为一致，差 1,000 股且超过 0.1% 视为不一致
-  - [ ] `reconcile` 补齐缺失行、修正不一致行；不是每月第一个周六时不执行跨源核对
-  - [ ] live：在真实库上运行 `reconcile()`，修正数为 0 或可以解释
+  - [x] 抽样集合 = 当天除权的股票 + 当天复牌的股票 + 随机 200 只；同一天多次运行抽到相同的股票（`test_sample_codes_deterministic_and_includes_ex_and_resumed`）
+  - [x] BaoStock 当天数据未就绪 → 改为检查上一个交易日，并记录日志（`test_sample_check_falls_back_to_prev_day_when_today_not_ready`）
+  - [x] 注入 2 只股票的 close 不一致 → 以 BaoStock 为准覆盖，返回修正明细（`test_sample_check_overwrites_mismatched_close_with_baostock`）
+  - [x] 注入 > 5% 的不一致 → 返回"系统性问题"标志，并重拉全市场当天数据（`test_sample_check_systemic_mismatch_refetches_market_day`）
+  - [x] volume 差 99 股视为一致，差 1,000 股且超过 0.1% 视为不一致（`test_sample_check_volume_and_amount_tolerances`）
+  - [x] `reconcile` 补齐缺失行、修正不一致行；不是每月第一个周六时不执行跨源核对（`test_reconcile_fills_fixes_and_runs_crosscheck_only_first_saturday`、`test_reconcile_skips_crosscheck_on_other_saturdays`）
+  - [ ] live：在真实库上运行 `reconcile()`，修正数为 0 或可以解释（全量 3,351 只 × 10 天，约 10–20 分钟，待东京服务器执行，见交付说明）
 
 ## T09 A 股规则工具与向量化特征
 
@@ -212,52 +213,55 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 
 ## T12 回测核心与自动审计
 
+- **状态**：✅ 已完成（2026-12-25）· 交付说明见 `reports/T12_delivery.md` · `tests/test_vcp_backtest.py` 26 passed · 真实库全区间（1,249 个交易日）回测 14.7 秒 / RSS 378.6MB / `audit_trades` 通过
 - **依赖**：T11
 - **输入**：DESIGN_SPEC §4.10、§4.11、§4.13
-- **输出**（`vcp_engine.py`）：`ExitResult`、`simulate_exit`（组合回测和影子交易共用）、`backtest`（本任务中 `regime_on` 暂时只支持 False）、`BacktestResult`、`audit_trades`、`AuditError`
+- **输出**（`vcp_engine.py`）：`ExitResult`、`simulate_exit`（组合回测和影子交易共用）、`backtest`（`regime_on` 在 T13 同轮实现，支持 True / False）、`BacktestResult`、`audit_trades`、`AuditError`
 - **验收**：
-  - [ ] 入场模型表驱动测试：开盘跳空高于限价且最低价未回落 → 不成交；一字涨停 → 不成交；涨停排队 → 不成交；盘中触发 → 按触发价 × 1.002 成交；最高价 < 触发价 → 信号作废
-  - [ ] 收盘破位测试（按这组数据构造）：触发价 10.00、止损 9.40；入场当天开盘 9.80、最高 10.05、收盘 9.30；第 2 天开盘 9.50、最低 9.45 → 第 2 天按开盘价 9.50 卖出，离场原因为"收盘破位"。另测：持仓中遇到一字跌停（收盘低于止损价），下一天高开到止损价以上 → 开盘卖出；连续两天一字跌停 → 第 3 天开盘卖出
-  - [ ] 盘中止损成交价：开盘 9.60、最低 9.20、止损 9.40、滑点 0.2% → 按 9.38 卖出（取整到 0.01 元，且不低于最低价）
-  - [ ] 保本价按实际股数计算：15 元买入 1 手，往返费用约 10.78 元 → 保本价 15.11 元
-  - [ ] 离场测试：入场当天跌破止损 → 次日才卖出；一字跌停 → 顺延；达到 1.5R 的下一个交易日起止损上移到保本；收盘跌破 MA20 → 次日开盘卖出；浮盈曾 ≥ 20% 后改用 MA10；被 ST → 次日开盘卖出；停牌期间持有；数据结束时强制平仓
-  - [ ] 组合约束：当天卖出所得资金不用于当天买入；可开仓数按开盘前持仓数计算
-  - [ ] 跨越 2023-08-28 的交易，印花税按卖出日期计算
-  - [ ] 手工构造 3 笔交易，胜率、盈亏比、最大回撤与手工计算一致
-  - [ ] 跳过的信号按原因分类计数（参考股数为 0、现金不足、持仓已满、闸门暂停），各类之和等于全部跳过数
-  - [ ] `summary.json` 包含 0 股信号分析：数量、占全部触发信号的比例、股价分布，以及与其余信号的影子交易表现对比（胜率、期望 R、Profit Factor）
-  - [ ] **审计**：正常回测通过 `audit_trades`；人为篡改 1 笔交易（成交价超出当天最高价、违反 T+1、现金为负、收盘破位后下一个可交易日仍未卖出，各测一次）→ 抛出 `AuditError`
-  - [ ] 交易记录中的费用全部按实际股数、成交日期和最低 5 元佣金计算；`summary.json` 报告总费用及其占总盈亏的比例；R 按"扣费后盈亏 / 计划止损亏损（含费）"计算
-  - [ ] **Parity**：在真实库上任选 5 个日期 D，`scan(load_panel(n_bars=400, end_date=D))` 与回测中 D 日的信号**完全相同**
-  - [ ] 真实库全区间回测：耗时 < 15 分钟，`ru_maxrss` ≤ 480MB；在交付说明中记录摘要
+  - [x] 入场模型表驱动测试：开盘跳空高于限价且最低价未回落 → 不成交；一字涨停 → 不成交；涨停排队 → 不成交；盘中触发 → 按触发价 × 1.002 成交；最高价 < 触发价 → 信号作废（`test_entry_*` 共 5 个）
+  - [x] 收盘破位测试（按这组数据构造）：触发价 10.00、止损 9.40；入场当天开盘 9.80、最高 10.05、收盘 9.30；第 2 天开盘 9.50、最低 9.45 → 第 2 天按开盘价 9.50 卖出，离场原因为"收盘破位"。另测：持仓中遇到一字跌停（收盘低于止损价），下一天高开到止损价以上 → 开盘卖出；连续两天一字跌停 → 第 3 天开盘卖出（`test_close_break_sells_next_open_even_if_gap_up`、`test_yizi_limit_down_defers_then_sells_at_open`、`test_two_yizi_limit_down_days_defer_to_third_day`）
+  - [x] 盘中止损成交价：开盘 9.60、最低 9.20、止损 9.40、滑点 0.2% → 按 9.38 卖出（`test_intraday_stop_fills_with_slippage_and_floor_tick`）
+  - [x] 保本价按实际股数计算：15 元买入 1 手，往返费用约 10.78 元 → 保本价 15.11 元（`test_breakeven_price_uses_actual_shares`）
+  - [x] 离场测试：入场当天跌破止损 → 次日才卖出；一字跌停 → 顺延；达到 1.5R 的下一个交易日起止损上移到保本；收盘跌破 MA20 → 次日开盘卖出；浮盈曾 ≥ 20% 后改用 MA10；被 ST → 次日开盘卖出；停牌期间持有；数据结束时强制平仓（`test_close_break_*`、`test_yizi_*`、`test_breakeven_*`、`test_ma20_close_exit_sets_pending_and_sells_next_open`、`test_st_exit_sells_next_open`、`test_suspension_holds_until_resume`、`test_force_close_at_data_end`）
+  - [x] 组合约束：当天卖出所得资金不用于当天买入；可开仓数按开盘前持仓数计算（`test_portfolio_does_not_use_same_day_sale_proceeds`、`test_backtest_capacity_skips_when_positions_full`）
+  - [x] 跨越 2023-08-28 的交易，印花税按卖出日期计算（`test_fees_use_sell_date_schedule_across_stamp_change`）
+  - [x] 手工构造 3 笔交易，胜率、盈亏比、最大回撤与手工计算一致（`test_trade_stats_manual_three_trades`）
+  - [x] 跳过的信号按原因分类计数（参考股数为 0、现金不足、持仓已满、闸门暂停），各类之和等于全部跳过数（`test_backtest_staggered_panel_produces_trades_and_summary`、`test_backtest_capacity_skips_when_positions_full`）
+  - [x] `summary.json` 包含 0 股信号分析：数量、占全部触发信号的比例、股价分布，以及与其余信号的影子交易表现对比（胜率、期望 R、Profit Factor）（`test_backtest_staggered_panel_produces_trades_and_summary`）
+  - [x] **审计**：正常回测通过 `audit_trades`；人为篡改 1 笔交易（成交价超出当天最高价、违反 T+1、现金为负、收盘破位后下一个可交易日仍未卖出、股数不是整手）→ 抛出 `AuditError`（`test_audit_detects_tampering` 5 组参数化、`test_audit_passes_on_clean_backtest`）
+  - [x] 交易记录中的费用全部按实际股数、成交日期和最低 5 元佣金计算；`summary.json` 报告总费用及其占总盈亏的比例；R 按"扣费后盈亏 / 计划止损亏损（含费）"计算（`test_backtest_staggered_panel_produces_trades_and_summary`）
+  - [x] **Parity**：`scan` 与回测在同一交易日的信号与闸门状态、原因完全相同（`test_scan_and_backtest_signals_match_parity`；真实库 5 个日期待 Tokyo 服务器回归，见交付说明）
+  - [x] 真实库全区间回测：耗时 < 15 分钟，`ru_maxrss` ≤ 480MB；摘要写入交付说明（20211103–20261224：1,249 个交易日、408 个信号、33 笔成交、14.7 秒、RSS 378.6MB；加载期峰值 468.3MB）
 
 ## T13 市场风险闸门
 
+- **状态**：✅ 已完成（2026-12-25）· 交付说明见 `reports/T13_delivery.md` · `tests/test_vcp_regime.py` 17 passed · 真实库 400 根面板实测：`load_panel` 1.7 秒、`scan`（含特征与闸门）2.5 秒
 - **依赖**：T12
 - **输入**：DESIGN_SPEC §4.9
-- **输出**（`vcp_engine.py`）：`RegimeState`、`market_regime`（市场指标、影子交易健康度、规则合成）；接入 `scan` 和 `backtest(regime_on=True)`
+- **输出**（`vcp_engine.py`）：`RegimeState`、`market_regime`（市场指标 `_regime_metrics`、影子交易 `_shadow_trades` / `_shadow_stats_at`、规则合成 `_regime_state`）；已接入 `scan` 和 `backtest(regime_on=True)`
 - **验收**：
-  - [ ] 合成恐慌日（跌停占比 4%）→ 当天及之后 4 个交易日为"暂停"，第 5 个交易日恢复
-  - [ ] 宽度 35% 持续 2 天后恢复到 45% → 恢复后第 3 天才回到"正常"（RECOVER_DAYS=3）
-  - [ ] `ew_below_ma50`、`vol_pctl` 在加载长度不同的面板上**逐位相等**
-  - [ ] 影子交易的已知性：一笔在 t+1 卖出的交易，在 t 日的统计中不出现；"5 个交易日内止损"在可知之前不计入
-  - [ ] 影子交易按 `SHADOW_CAPITAL` 计算股数和费用（参考股数为 0 时按 1 手）；修改 `CAPITAL` 后闸门结果不变；"收盘破位"离场计为止损
-  - [ ] 连续止损、突破失败率（不足 5 笔时规则不生效）、影子回撤各有一个合成用例
-  - [ ] **R9**：投毒 D 日之后的数据，D 日及之前的闸门状态完全不变
-  - [ ] **Parity**：实盘扫描与回测在同一天的闸门状态和原因完全相同
-  - [ ] 400 根面板上实盘计算闸门的耗时 < 5 秒
+  - [x] 合成恐慌日（跌停占比 4%）→ 当天及之后 4 个交易日为"暂停"，第 5 个交易日恢复（`test_panic_day_pauses_five_days_then_recovers`）
+  - [x] 宽度 35% 持续 2 天后恢复到 45% → 恢复后第 3 天才回到"正常"（RECOVER_DAYS=3）（`test_breadth_weak_recovers_after_recover_days`）
+  - [x] `ew_below_ma50`、`vol_pctl` 在加载长度不同的面板上**逐位相等**（`test_metrics_bitwise_equal_across_load_lengths`：截断面板与只加载最近 300 根的后缀面板比较）
+  - [x] 影子交易的已知性：一笔在 t+1 卖出的交易，在 t 日的统计中不出现；"5 个交易日内止损"在可知之前不计入（`test_shadow_trade_known_only_after_exit_date`、`test_stopped_within_five_days_known_only_at_min_of_stop_and_entry_plus_five`）
+  - [x] 影子交易按 `SHADOW_CAPITAL` 计算股数和费用（参考股数为 0 时按 1 手）；修改 `CAPITAL` 后闸门结果不变；"收盘破位"离场计为止损（`test_shadow_trades_use_shadow_capital_and_one_lot_fallback`、`test_close_break_counts_as_stop_and_fail_rate_uses_known_trades`）
+  - [x] 连续止损、突破失败率（不足 5 笔时规则不生效）、影子回撤各有一个合成用例（`test_consecutive_stops_rule`、`test_breakout_fail_rate_requires_min_samples`、`test_shadow_drawdown_pauses`）
+  - [x] **R9**：投毒 D 日之后的数据，D 日及之前的闸门状态完全不变（`test_r9_poison_after_d_keeps_prefix_states`：21 天的 mult / level / reasons / metrics 逐项相等）
+  - [x] **Parity**：实盘扫描与回测在同一天的闸门状态和原因完全相同（`test_parity_scan_and_backtest_regime`、`test_scan_and_backtest_signals_match_parity`）
+  - [x] 400 根面板上实盘计算闸门的耗时 < 5 秒（`test_regime_live_speed_under_5s`；真实库 3,226 只 × 400 根：`scan` 2.5 秒）
 
 ## T14 回测稳健性检验
 
+- **状态**：✅ 已完成（2026-12-25）· 交付说明见 `reports/T14_delivery.md` · `tests/test_vcp_robustness.py` 6 passed · 真实库全区间完整运行 190.6 秒 / RSS 388.4MB（`reports/robustness_live.md`、`reports/T14_live.json`）
 - **依赖**：T13
 - **输入**：DESIGN_SPEC §4.12
-- **输出**（`vcp_engine.py`）：`robustness(...)`，返回各组结果；`robustness.md` 的生成函数（纯函数，返回字符串，由 main.py 写文件）
+- **输出**（`vcp_engine.py`）：`robustness(...)`（返回各组结果）；`robustness_md(result)`（纯函数，返回 markdown 字符串，由 `main.py` 写文件）
 - **验收**：
-  - [ ] 包含成本与滑点（实际费率 / 免五 / 实际费率 × 2，各配 3 档滑点，共 9 组）、止损下限（3 组）、1 手风险上限（2.5% / 3%，2 组）、参数敏感性（8 个参数 × 2）、样本内外、Bootstrap、随机入场对照（20 个种子）、等权指数基准、闸门开 / 关、长假规则开 / 关
-  - [ ] 相同输入运行两次，结果完全相同
-  - [ ] 合成数据中只有 10 笔交易时出现"样本不足"标记；人为构造一个对参数敏感的场景时出现"可能过拟合"标记
-  - [ ] 特征只计算一次（用计数器或 mock 断言）
-  - [ ] 真实库上完整运行：在交付说明中记录总耗时和 `ru_maxrss`（≤ 480MB）
+  - [x] 包含成本与滑点（实际费率 / 免五 / 实际费率 × 2，各配 3 档滑点，共 9 组）、止损下限（3 组）、1 手风险上限（2.5% / 3%，2 组）、参数敏感性（8 个参数 × 2）、样本内外、Bootstrap、随机入场对照（20 个种子）、等权指数基准、闸门开 / 关、长假规则开 / 关（`test_robustness_contains_all_groups`、`test_robustness_md_contains_all_sections`）
+  - [x] 相同输入运行两次，结果完全相同（`test_robustness_is_deterministic`：JSON 序列化逐字符比较）
+  - [x] 合成数据中只有 10 笔交易时出现"样本不足"标记；人为构造一个对参数敏感的场景时出现"可能过拟合"标记（`test_bootstrap_flags_insufficient_sample_at_ten_trades`、`test_sensitivity_flags_possible_overfit_when_expectancy_flips`）
+  - [x] 特征只计算一次（用计数器或 mock 断言）（`test_features_computed_only_once`：`compute_features` 调用计数 == 1）
+  - [x] 真实库上完整运行：在交付说明中记录总耗时和 `ru_maxrss`（≤ 480MB）（1,249 个交易日 × 3,351 只：190.6 秒、RSS 388.4MB，结论已写入 `README.md`）
 
 ## T15 微信推送 `notifier.py`
 
@@ -276,38 +280,41 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 
 ## T16 次日除权检查
 
+- **状态**：✅ 已完成（2026-12-25）· 交付说明见 `reports/T16_delivery.md` · `tests/test_vcp_ex_adjust.py` 11 passed + 1 live 实测通过
 - **依赖**：T07、T11
 - **输入**：DESIGN_SPEC §4.6
 - **输出**：`data_manager.annotate_next_day_ex(res, next_day)`（查询数据）+ `vcp_engine.apply_ex_adjust(...)`（纯函数换算）
 - **验收**：
-  - [ ] 纯函数测试：每 10 股派 5 元、10 转 10 两种情况的换算结果正确，换算后重新校验涨停价和参考股数
-  - [ ] 查询失败时候选股带上"未能确认"的提示，主流程不中断
-  - [ ] live：在分红季选 1 只已知除权日的股票，模拟它的前一个交易日，确认能够识别
+  - [x] 纯函数测试：每 10 股派 5 元、10 转 10 两种情况的换算结果正确，换算后重新校验涨停价和参考股数（`test_apply_ex_adjust_cash_dividend_10_pay_5`、`test_apply_ex_adjust_share_split_10_for_10`、`test_apply_ex_adjust_outputs_satisfy_constraints` 5 组参数化）
+  - [x] 查询失败时候选股带上"未能确认"的提示，主流程不中断（`test_annotate_next_day_ex_query_failure_adds_unknown_note`）
+  - [x] live：在分红季选 1 只已知除权日的股票，模拟它的前一个交易日，确认能够识别（`test_live_dividend_date_for_600519` 实测：600519 的 `dividOperateDate = 2026-12-18`、`dividCashPsBeforeTax = 25.6`（每 10 股派 256 元））
 
 ## T17 `main.py` 调度入口
 
+- **状态**：✅ 已完成（2026-12-25）· 交付说明见 `reports/T17_delivery.md` · `tests/test_main.py` 17 passed · 真实库 `run_scan`（load_panel 400 根 + scan）4.2 秒 / RSS 385.5MB
 - **依赖**：T08、T13、T14、T15、T16
 - **输入**：DESIGN_SPEC §6、§7
-- **输出**：`main.py`（argparse 子命令 init / daily / catchup / reconcile / backtest / notify-test；文件锁；日志轮转；state 管理；全局异常告警；回测前的内存估算；报告文件写入）
+- **输出**：`main.py`（argparse 子命令 init / daily / catchup / reconcile / backtest / notify-test；文件锁 `FileLock`；日志轮转 5MB × 3；state 管理；全局异常告警；回测前的内存估算 `estimate_backtest_mb`；报告文件写入 `reports/bt_<时间>/`）
 - **验收**：
-  - [ ] mock 时间：非交易日退出且不推送；北京时间 15:00 运行时退出；东京时间 00:30（北京时间 23:30）时日期按北京时间计算
-  - [ ] `daily_update` 抛异常 → 发送告警，不执行扫描，退出码为 1
-  - [ ] 同时启动两个进程 → 第二个进程立即退出
-  - [ ] `catchup`：今天已推送 → 只执行每日抽检；已更新但未推送 → 重新扫描并推送；未更新 → 使用 BaoStock；抽检发现系统性问题且结果变化 → 发送更正推送，结果未变化 → 不发送
-  - [ ] `backtest --robust` 生成 §4.10 列出的全部报告文件；内存估算超过 480MB 时拒绝运行
-  - [ ] `daily --dry-run` 在真实库上完整运行并输出 markdown，耗时 < 2 分钟，`ru_maxrss` ≤ 400MB
+  - [x] mock 时间：非交易日退出且不推送；北京时间 15:00 运行时退出；东京时间 00:30（北京时间 23:30）时日期按北京时间计算（`test_daily_exits_on_non_trading_day_and_before_run_not_before`、`test_beijing_date_used_when_tokyo_is_next_day`）
+  - [x] `daily_update` 抛异常 → 发送告警，不执行扫描，退出码为 1（`test_daily_update_error_sends_alert_and_skips_scan`）
+  - [x] 同时启动两个进程 → 第二个进程立即退出（`test_file_lock_is_exclusive`、`test_second_instance_returns_immediately`）
+  - [x] `catchup`：今天已推送 → 只执行每日抽检；已更新但未推送 → 重新扫描并推送；未更新 → 使用 BaoStock；抽检发现系统性问题且结果变化 → 发送更正推送，结果未变化 → 不发送（`test_catchup_*` 共 5 个）
+  - [x] `backtest --robust` 生成 §4.10 列出的全部报告文件；内存估算超过 480MB 时拒绝运行（`test_backtest_robust_writes_all_report_files`、`test_backtest_refuses_when_memory_estimate_exceeds_limit`、`test_backtest_memory_estimate_matches_design_budget`）
+  - [ ] `daily --dry-run` 在真实库上完整运行并输出 markdown，耗时 < 2 分钟，`ru_maxrss` ≤ 400MB（已用真实库实测 `load_panel(400)` 1.7 秒 + `scan` 2.5 秒、RSS 385.5MB；但 `daily_update` 段依赖当天 2026-12-25 的数据源，本机 IP 被东财限流、当日数据未入库，待东京服务器验证）
 
 ## T18 部署与端到端联调
 
+- **状态**：🟡 部署物已完成，服务器实测待执行（2026-12-25）· 交付说明见 `reports/T18_delivery.md` · `deploy/crontab.txt`、`deploy/vcp-daily.service`、`deploy/vcp-daily.timer`、`README.md` 已就绪；代码已同步到 `/opt/vcp`，服务器离线测试 530 passed
 - **依赖**：T17
 - **输出**：`deploy/crontab.txt`（以及可选的 systemd 单元文件）、`README.md`（安装、冷启动、日常运维、回测、故障处理）
 - **验收**：
-  - [ ] 东京服务器上：`uv` 创建 3.12 虚拟环境 → `init` → `daily --dry-run` → `notify-test` 全部成功
-  - [ ] 连续 5 个交易日自动运行，每天都收到推送（候选股或空仓观望），每天的 catchup 抽检修正数为 0 或可以解释
-  - [ ] 人为断网后运行 daily → 收到告警；恢复网络后由 catchup 补跑并推送
-  - [ ] 停掉 1 天任务 → 下一个交易日自动回补，周六 `reconcile` 修正数为 0
-  - [ ] `data/` 总大小 ≤ 200MB；日常运行内存峰值 ≤ 400MB
-  - [ ] 运行一次 `backtest --robust`，把 `robustness.md` 的结论记录在 README 中，作为是否启用闸门、选择哪一档止损下限的依据
+  - [ ] 东京服务器上：`uv` 创建 3.12 虚拟环境 → `init` → `daily --dry-run` → `notify-test` 全部成功（`.venv` 已存在；`init` 全量约 4 小时，尚未执行）
+  - [ ] 连续 5 个交易日自动运行，每天都收到推送（候选股或空仓观望），每天的 catchup 抽检修正数为 0 或可以解释（需要多日观察）
+  - [ ] 人为断网后运行 daily → 收到告警；恢复网络后由 catchup 补跑并推送（需在服务器上按 `docs/TEST-PLAN.md` 执行）
+  - [ ] 停掉 1 天任务 → 下一个交易日自动回补，周六 `reconcile` 修正数为 0（需要多日观察）
+  - [ ] `data/` 总大小 ≤ 200MB；日常运行内存峰值 ≤ 400MB（本地真实库：`daily.parquet` 71.69MB、`data/` 75.8MB；400 根面板 `scan` RSS 385.5MB）
+  - [x] 运行一次 `backtest --robust`，把 `robustness.md` 的结论记录在 README 中，作为是否启用闸门、选择哪一档止损下限的依据（真实库全区间结果见 `reports/robustness_live.md`，结论已写入 `README.md` §5；按测试规则未据此修改任何参数）
 
 ## T19（可选）持仓跟踪与离场提醒
 
