@@ -1,0 +1,6 @@
+total 73544
+-rw-rw-r-- 1 ubuntu ubuntu    11848 Dec 25 21:19 calendar.parquet
+-rw-rw-r-- 1 ubuntu ubuntu 75172119 Dec 25 21:16 daily.parquet
+-rw-rw-r-- 1 ubuntu ubuntu    14062 Dec 25 21:17 g_base.parquet
+-rw-rw-r-- 1 ubuntu ubuntu    56043 Dec 25 21:19 meta.parquet
+-rw-rw-r-- 1 ubuntu ubuntu    46890 Dec 25 21:17 state.json

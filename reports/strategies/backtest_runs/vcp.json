@@ -1,0 +1,104 @@
+{
+  "strategy": "vcp",
+  "regime_on": true,
+  "start": 20211103,
+  "end": 20261227,
+  "exit_code": 0,
+  "seconds": 24.5,
+  "summary": {
+    "end": 20261225,
+    "avg_hold_days": 8.515151515151516,
+    "expectancy_r": -0.3529033871854607,
+    "zero_share": {
+      "n_signals": 2,
+      "ratio_of_signals": 0.004901960784313725,
+      "price_distribution": {
+        "n": 2,
+        "min": 62.93,
+        "p25": 71.925,
+        "median": 80.92,
+        "p75": 89.91499999999999,
+        "max": 98.91
+      },
+      "shadow_stats": {
+        "n": 2,
+        "win_rate": 0.0,
+        "expectancy_r": -0.8030112022365036,
+        "profit_factor": 0.0
+      },
+      "other_shadow_stats": {
+        "n": 81,
+        "win_rate": 0.2345679012345679,
+        "expectancy_r": -0.1425113490228705,
+        "profit_factor": 0.7302825987077488
+      }
+    },
+    "n_trades": 33,
+    "total_fees": 432.73024636094345,
+    "n_days": 1250,
+    "avg_win_pct": 0.03780241913658411,
+    "max_consec_losses": 10,
+    "exposure": 0.144,
+    "annual_return": -0.03002791143792738,
+    "regime": {
+      "days": {
+        "正常": 332,
+        "减半": 201,
+        "暂停": 717
+      },
+      "rules": {
+        "宽度偏弱": 680,
+        "趋势破坏": 421,
+        "宽度极弱": 364,
+        "影子回撤": 280,
+        "波动放大": 157,
+        "恐慌": 151,
+        "连续止损": 27,
+        "突破失败率": 9
+      },
+      "n_rule_keys": 282
+    },
+    "payoff_ratio": 0.8917956367299164,
+    "avg_loss_pct": -0.04238910528335845,
+    "total_return": -0.1403501057285046,
+    "fee_to_pnl_ratio": 0.15416099764043797,
+    "total_pnl": -2807.002114570086,
+    "start": 20211103,
+    "n_signals": 408,
+    "profit_factor": 0.32728779937185654,
+    "max_drawdown": 0.1741491878724224,
+    "signal_stats": {
+      "n": 83,
+      "win_rate": 0.2289156626506024,
+      "expectancy_r": -0.15842700813645202,
+      "profit_factor": 0.7038695651515207
+    },
+    "initial_capital": 20000.0,
+    "n_signals_filled": 83,
+    "skipped": {
+      "参考股数为0": 2,
+      "现金不足": 0,
+      "持仓已满": 63,
+      "闸门暂停": 156
+    },
+    "win_rate": 0.2727272727272727,
+    "final_equity": 17192.997885429908,
+    "skipped_total": 221,
+    "exit_reasons": {
+      "跌破MA20": 16,
+      "止损": 15,
+      "跌破MA10": 2
+    }
+  },
+  "audit": {
+    "ok": true,
+    "keys": [
+      "checked_equity_days",
+      "checked_trades",
+      "ok",
+      "r6_dates",
+      "r6_sampled"
+    ]
+  },
+  "report_dir": "bt_20261226_111012"
+}

@@ -1,0 +1,95 @@
+{
+  "strategy": "vcp",
+  "regime_on": false,
+  "start": 20211103,
+  "end": 20261227,
+  "exit_code": 0,
+  "seconds": 26.7,
+  "summary": {
+    "end": 20261225,
+    "avg_hold_days": 9.65625,
+    "expectancy_r": -0.1775008889988036,
+    "zero_share": {
+      "n_signals": 0,
+      "ratio_of_signals": 0.0,
+      "price_distribution": {
+        "n": 0,
+        "min": NaN,
+        "p25": NaN,
+        "median": NaN,
+        "p75": NaN,
+        "max": NaN
+      },
+      "shadow_stats": {
+        "n": 0,
+        "win_rate": 0.0,
+        "expectancy_r": 0.0,
+        "profit_factor": 0.0
+      },
+      "other_shadow_stats": {
+        "n": 83,
+        "win_rate": 0.2289156626506024,
+        "expectancy_r": -0.15842700813645202,
+        "profit_factor": 0.7038695651515207
+      }
+    },
+    "n_trades": 64,
+    "total_fees": 820.9384992352929,
+    "n_days": 1250,
+    "avg_win_pct": 0.07040304165633694,
+    "max_consec_losses": 12,
+    "exposure": 0.3104,
+    "annual_return": -0.027424903741522955,
+    "regime": {
+      "days": {
+        "正常": 1250,
+        "减半": 0,
+        "暂停": 0
+      },
+      "rules": {},
+      "n_rule_keys": 0
+    },
+    "payoff_ratio": 1.7380044453306958,
+    "avg_loss_pct": -0.040507975595506104,
+    "total_return": -0.12884594103367586,
+    "fee_to_pnl_ratio": 0.3185736751384064,
+    "total_pnl": -2576.918820673525,
+    "start": 20211103,
+    "n_signals": 408,
+    "profit_factor": 0.6569149305137273,
+    "max_drawdown": 0.2707631466103845,
+    "signal_stats": {
+      "n": 83,
+      "win_rate": 0.2289156626506024,
+      "expectancy_r": -0.15842700813645202,
+      "profit_factor": 0.7038695651515207
+    },
+    "initial_capital": 20000.0,
+    "n_signals_filled": 83,
+    "skipped": {
+      "参考股数为0": 0,
+      "现金不足": 1,
+      "持仓已满": 88,
+      "闸门暂停": 0
+    },
+    "win_rate": 0.265625,
+    "final_equity": 17423.081179326484,
+    "skipped_total": 89,
+    "exit_reasons": {
+      "跌破MA20": 33,
+      "止损": 25,
+      "跌破MA10": 6
+    }
+  },
+  "audit": {
+    "ok": true,
+    "keys": [
+      "checked_equity_days",
+      "checked_trades",
+      "ok",
+      "r6_dates",
+      "r6_sampled"
+    ]
+  },
+  "report_dir": "bt_20261226_111039"
+}

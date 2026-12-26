@@ -1,0 +1,173 @@
+def _window_codes(path: Path, d0: int, d1: int) -> np.ndarray:
+    """窗口 ``[d0, d1]`` 内出现过的代码（升序去重）；按小块流式读取，内存有界。"""
+    parts: list[np.ndarray] = []
+    for table in _iter_file_batches(path, ["code", "date"]):
+        dates = table.column("date").to_numpy(zero_copy_only=False)
+        mask = (dates >= d0) & (dates <= d1)
+        if mask.any():
+            parts.append(np.unique(table.column("code").to_numpy(zero_copy_only=False)[mask]))
+    if not parts:
+        return np.empty(0, dtype=np.int32)
+    return np.unique(np.concatenate(parts)).astype(np.int32)
+
+
+def _wide_arrays(t_len: int, n_codes: int) -> dict[str, np.ndarray]:
+    """面板宽表的初始数组（T × N）；停牌位置由前值填充、成交量为 0。"""
+    return {
+        "open": np.full((t_len, n_codes), np.nan, dtype=np.float32),
+        "high": np.full((t_len, n_codes), np.nan, dtype=np.float32),
+        "low": np.full((t_len, n_codes), np.nan, dtype=np.float32),
+        "close": np.full((t_len, n_codes), np.nan, dtype=np.float32),
+        "volume": np.zeros((t_len, n_codes), dtype=np.float32),
+        "amount": np.zeros((t_len, n_codes), dtype=np.float32),
+        "g": np.ones((t_len, n_codes), dtype=np.float64),
+        "close_raw": np.zeros((t_len, n_codes), dtype=np.int32),
+        "preclose_raw": np.zeros((t_len, n_codes), dtype=np.int32),
+        "lim": np.zeros((t_len, n_codes), dtype=np.uint8),
+        "traded": np.zeros((t_len, n_codes), dtype=bool),
+        "is_st": np.zeros((t_len, n_codes), dtype=bool),
+    }
+
+
+def _log_g_anomalies(anomalies: list[tuple[int, float]]) -> None:
+    """把复权比例异常写入日志（§3.3：由 pending_verify 重拉校验）。"""
+    if not anomalies:
+        return
+    bad_codes = sorted({code for code, _ in anomalies})
+    logger.warning(
+        "复权比例异常 %d 行（r < %.3f 或 > %.0f，应由 BaoStock 重拉校验）：代码 %s%s",
+        len(anomalies),
+        G_ANOMALY_MIN,
+        G_ANOMALY_MAX,
+        bad_codes[:10],
+        "…" if len(bad_codes) > 10 else "",
+    )
+
+
+def _stream_panel(path: Path, dates: np.ndarray, codes: np.ndarray, arrays: dict[str, np.ndarray]):
+    """单遍流式读取：推导每行的 ``G``（§3.3）并直接写入宽表，不在内存里保留长表行。
+
+    与 ``compute_g`` 逐位一致：同一 code 内按 ``G_s = G_{s-1} × r_s`` 顺序累乘，跨批次的代码
+    用批次末尾的累计值续乘（float64 乘法顺序不变）；后复权 ``P^h = raw × G``、``V^h = volume / G``。
+    返回 ``(first_dates, anomalies)``。
+    """
+    base = _gbase_map()
+    first_dates: dict[int, int] = {}
+    anomalies: list[tuple[int, float]] = []
+    carry_code, carry_close, carry_g = -1, 0.0, 1.0
+    columns = ["code", "date", "close", "preclose", "open", "high", "low", "volume", "amount", "is_st"]
+    lo, hi = int(dates[0]), int(dates[-1])
+    for table in _iter_file_batches(path, columns):
+        full_codes = table.column("code").to_numpy(zero_copy_only=False)
+        dates_col = table.column("date").to_numpy(zero_copy_only=False)
+        close = table.column("close").to_numpy(zero_copy_only=False).astype(np.float64)
+        pre = table.column("preclose").to_numpy(zero_copy_only=False).astype(np.float64)
+        n = full_codes.size
+        if n == 0:
+            continue
+        if int(full_codes[0]) < carry_code:
+            raise DataSourceError("daily.parquet 未按 code 升序排列，无法加载面板")
+        prev_close = np.empty(n, dtype=np.float64)
+        prev_close[0] = carry_close
+        prev_close[1:] = close[:-1]
+        same = np.empty(n, dtype=bool)
+        same[0] = int(full_codes[0]) == carry_code
+        same[1:] = full_codes[1:] == full_codes[:-1]
+        if not same[0]:
+            first_dates[int(full_codes[0])] = int(dates_col[0])
+        for pos in np.flatnonzero(~same[1:]) + 1:
+            first_dates[int(full_codes[pos])] = int(dates_col[pos])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            raw_ratio = prev_close / pre
+        ok = same & (pre > 0) & (prev_close > 0) & np.isfinite(raw_ratio)
+        ratio = np.where(ok, raw_ratio, 1.0)
+        for pos in np.flatnonzero(ok & ((raw_ratio < G_ANOMALY_MIN) | (raw_ratio > G_ANOMALY_MAX))):
+            anomalies.append((int(full_codes[pos]), float(raw_ratio[pos])))
+        g = np.empty(n, dtype=np.float64)
+        starts, ends = _code_runs(full_codes)
+        for start, end in zip(starts, ends):
+            seg = ratio[start:end].copy()
+            if int(start) == 0 and bool(same[0]):
+                seg[0] = carry_g * ratio[0]
+            else:
+                seg[0] = base.get(int(full_codes[start]), 1.0)
+            g[start:end] = np.cumprod(seg)
+        carry_code, carry_close, carry_g = int(full_codes[-1]), float(close[-1]), float(g[-1])
+        mask = (dates_col >= lo) & (dates_col <= hi)
+        if not mask.any():
+            continue
+        t_i = np.searchsorted(dates, dates_col[mask]).astype(np.int32)
+        c_j = np.searchsorted(codes, full_codes[mask]).astype(np.int32)
+        g_sel = g[mask]
+        open_ = table.column("open").to_numpy(zero_copy_only=False)[mask]
+        high = table.column("high").to_numpy(zero_copy_only=False)[mask]
+        low = table.column("low").to_numpy(zero_copy_only=False)[mask]
+        close_sel = table.column("close").to_numpy(zero_copy_only=False)[mask]
+        pre_sel = table.column("preclose").to_numpy(zero_copy_only=False)[mask]
+        vol = table.column("volume").to_numpy(zero_copy_only=False)[mask]
+        amt = table.column("amount").to_numpy(zero_copy_only=False)[mask]
+        st = table.column("is_st").to_numpy(zero_copy_only=False)[mask]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            for name, raw in (("open", open_), ("high", high), ("low", low), ("close", close_sel)):
+                arrays[name][t_i, c_j] = (raw.astype(np.float64) * g_sel / 100.0).astype(np.float32)
+            arrays["volume"][t_i, c_j] = (vol.astype(np.float64) / g_sel).astype(np.float32)
+        arrays["amount"][t_i, c_j] = amt.astype(np.float32)
+        arrays["g"][t_i, c_j] = g_sel
+        arrays["close_raw"][t_i, c_j] = close_sel
+        arrays["preclose_raw"][t_i, c_j] = pre_sel
+        arrays["lim"][t_i, c_j] = _lim_bits(high, low, close_sel, pre_sel, int(config.RISK.LIMIT_PCT))
+        arrays["traded"][t_i, c_j] = True
+        arrays["is_st"][t_i, c_j] = st != 0
+    return first_dates, anomalies
+
+
+def load_panel(n_bars: int | None = None, end_date: int | None = None) -> Panel:
+    """加载 T×N 宽表面板（§3.3、§3.7；T04）。
+
+    - 按小块流式读取全历史推导每行的累计复权因子 ``G``（固定锚点 ``g_base``、float64 顺序累乘），
+      边推导边写入宽表，不在内存里保留长表行；结果与一次性读取再截取逐位相同，峰值内存远低于预算
+      （T04-1 的 300MB、T12-1 / T14-1 的 480MB）。
+    - 日期轴取交易日历中的交易日（没有日历缓存时退回数据自身）；代码为窗口内有数据的股票。
+    - 长表用 ``np.searchsorted`` 写入宽表（不用 ``pivot_table``）；停牌日价格沿用前值、
+      成交量与成交额填 0、``traded=False``；后复权 OHLC 与复权成交量 ``V^h = volume / G``。
+    """
+    if n_bars is not None and int(n_bars) < 1:
+        raise ValueError(f"n_bars 必须 ≥ 1：{n_bars}")
+    path = Path(config.PATHS.daily_file)
+    if not path.exists():
+        raise DataSourceError(f"数据文件不存在：{path.name}（请先执行冷启动）")
+    data_dates = _history_dates(path)
+    if data_dates.size == 0:
+        raise DataSourceError("daily.parquet 为空，无法加载面板")
+    cal = _load_calendar()
+    dates = _panel_dates(data_dates, cal, end_date, n_bars)
+    d0, d1 = int(dates[0]), int(dates[-1])
+    codes = _window_codes(path, d0, d1)
+    if codes.size == 0:
+        raise DataSourceError(f"日期范围 {d0}–{d1} 内没有行情数据")
+    t_len, n_codes = dates.size, codes.size
+    arrays = _wide_arrays(t_len, n_codes)
+    first_dates, anomalies = _stream_panel(path, dates, codes, arrays)
+    _log_g_anomalies(anomalies)
+    traded = arrays["traded"]
+    for name in _PANEL_FILL_COLUMNS:
+        arrays[name] = _fill_forward(arrays[name], traded, copy=False)
+    listed_days = _panel_listed_days(dates, codes, cal, _load_meta(), first_dates, data_dates)
+    logger.info("面板已加载：%d 个交易日 × %d 只股票（%d–%d，n_bars=%s）", t_len, n_codes, d0, d1, n_bars)
+    return Panel(
+        dates=dates,
+        codes=codes,
+        open=arrays["open"],
+        high=arrays["high"],
+        low=arrays["low"],
+        close=arrays["close"],
+        volume=arrays["volume"],
+        amount=arrays["amount"],
+        g=arrays["g"],
+        close_raw=arrays["close_raw"],
+        preclose_raw=arrays["preclose_raw"],
+        lim=arrays["lim"],
+        traded=traded,
+        is_st=arrays["is_st"],
+        listed_days=listed_days,
+    )

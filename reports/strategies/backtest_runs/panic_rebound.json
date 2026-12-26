@@ -1,0 +1,100 @@
+{
+  "strategy": "panic_rebound",
+  "regime_on": true,
+  "start": 20211103,
+  "end": 20261227,
+  "exit_code": 0,
+  "seconds": 34.4,
+  "summary": {
+    "exposure": 0.0192,
+    "payoff_ratio": 2.3441319765653286,
+    "n_trades": 15,
+    "n_days": 1250,
+    "fee_to_pnl_ratio": 0.1314317716938304,
+    "avg_hold_days": 3.066666666666667,
+    "total_pnl": 1494.4962571554206,
+    "max_consec_losses": 3,
+    "skipped_total": 4066,
+    "avg_win_pct": 0.09082646048344538,
+    "avg_loss_pct": -0.03874630839536868,
+    "exit_reasons": {
+      "止损": 6,
+      "止盈": 6,
+      "时间止损": 2,
+      "收盘破位": 1
+    },
+    "signal_stats": {
+      "n": 2868,
+      "win_rate": 0.4609483960948396,
+      "expectancy_r": 0.16485861639183125,
+      "profit_factor": 1.336926598968753
+    },
+    "regime": {
+      "days": {
+        "正常": 692,
+        "减半": 4,
+        "暂停": 554
+      },
+      "rules": {
+        "影子回撤": 554,
+        "突破失败率": 180,
+        "连续止损": 74
+      },
+      "n_rule_keys": 725
+    },
+    "win_rate": 0.4666666666666667,
+    "profit_factor": 1.7830819811676715,
+    "zero_share": {
+      "n_signals": 0,
+      "ratio_of_signals": 0.0,
+      "price_distribution": {
+        "n": 0,
+        "min": NaN,
+        "p25": NaN,
+        "median": NaN,
+        "p75": NaN,
+        "max": NaN
+      },
+      "shadow_stats": {
+        "n": 0,
+        "win_rate": 0.0,
+        "expectancy_r": 0.0,
+        "profit_factor": 0.0
+      },
+      "other_shadow_stats": {
+        "n": 2868,
+        "win_rate": 0.4609483960948396,
+        "expectancy_r": 0.16485861639183125,
+        "profit_factor": 1.336926598968753
+      }
+    },
+    "end": 20261225,
+    "n_signals_filled": 2868,
+    "start": 20211103,
+    "annual_return": 0.014634279275067996,
+    "total_return": 0.0747248128577711,
+    "total_fees": 196.42429086773532,
+    "skipped": {
+      "参考股数为0": 0,
+      "现金不足": 1,
+      "持仓已满": 402,
+      "闸门暂停": 3663
+    },
+    "final_equity": 21494.49625715542,
+    "max_drawdown": 0.03767076211203624,
+    "n_signals": 4104,
+    "initial_capital": 20000.0,
+    "expectancy_r": 0.47827582126561896
+  },
+  "audit": {
+    "ok": true,
+    "keys": [
+      "checked_equity_days",
+      "checked_trades",
+      "ok",
+      "r6_dates",
+      "r6_sampled"
+    ]
+  },
+  "report_dir": "bt_20261226_111551"
+}

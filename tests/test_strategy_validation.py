@@ -110,6 +110,24 @@ def test_ensure_split_never_overwritten(tmp_path):
     assert payload["oos_start"] == 20240101 and payload["created_at"] == 20240101
 
 
+def test_save_status_writes_valid_json_when_metrics_contain_nan(tmp_path):
+    """``STATUS.json`` 必须是合法 JSON：NaN / inf 写成 ``null``，不再出现裸 ``NaN``。"""
+    status = {
+        "fb_relay": {
+            "status": "未通过",
+            "validated_at": 20261226,
+            "metrics": {"random_pct": float("nan"), "oos_expectancy": float("-inf"), "oos_n": 3},
+        }
+    }
+    path = sv.save_status(status, tmp_path)
+    text = path.read_text(encoding="utf-8")
+    assert "NaN" not in text and "Infinity" not in text
+    payload = json.loads(text)  # 严格 JSON 解析
+    assert payload["fb_relay"]["metrics"]["random_pct"] is None
+    assert payload["fb_relay"]["metrics"]["oos_n"] == 3
+    assert sv.load_status(tmp_path)["fb_relay"]["status"] == "未通过"
+
+
 # ---------------------------------------------------------------------------
 # 验证流程（小面板 + 临时目录）
 # ---------------------------------------------------------------------------

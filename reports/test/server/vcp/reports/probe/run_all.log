@@ -1,0 +1,67 @@
+2026-12-25 21:56:44,438 INFO data_manager: BaoStock 登录成功（累计 1 次，原因：session）
+2026-12-25 21:56:49,317 INFO data_manager: 交易日历已刷新（来源 baostock，交易日 1700 个，覆盖到 20261231）
+2026-12-25 22:01:59,993 INFO data_manager: BaoStock 登录成功（累计 2 次，原因：session）
+2026-12-25 22:02:47,375 INFO data_manager: 股票元数据已刷新：主板 3490 只（其中已退市 297 只）
+2026-12-25 22:03:13,256 INFO data_manager: BaoStock 登录成功（累计 3 次，原因：session）
+2026-12-25 22:04:00,411 INFO data_manager: 股票元数据已刷新：主板 3490 只（其中已退市 297 只）
+2026-12-25 22:10:34,147 INFO data_manager: BaoStock 登录成功（累计 4 次，原因：session）
+2026-12-25 22:11:27,268 INFO data_manager: 股票元数据已刷新：主板 3490 只（其中已退市 297 只）
+2026-12-25 22:12:59,879 INFO data_manager: BaoStock 登录成功（累计 5 次，原因：session）
+2026-12-25 22:13:30,839 INFO data_manager: BaoStock 登录成功（累计 6 次，原因：session）
+2026-12-25 22:13:42,584 INFO data_manager: 交易日历已刷新（来源 baostock，交易日 1700 个，覆盖到 20261231）
+2026-12-25 22:13:45,370 INFO data_manager: BaoStock 登录成功（累计 7 次，原因：session）
+2026-12-25 22:14:30,867 INFO data_manager: 股票元数据已刷新：主板 3490 只（其中已退市 297 只）
+2026-12-25 22:14:32,585 INFO data_manager: BaoStock 登录成功（累计 1 次，原因：session）
+2026-12-25 22:15:31,275 WARNING data_manager: BaoStock query_history_k_data_plus 第 1 次请求失败：_BsQueryError: error_code=10002007 网络接收错误。
+2026-12-25 22:15:33,830 INFO data_manager: BaoStock 登录成功（累计 2 次，原因：query_history_k_data_plus 重试（_BsQueryError: error_code=10002007 网络接收错误。））
+2026-12-25 22:15:47,561 INFO data_manager: BaoStock 登录成功（累计 3 次，原因：session）
+2026-12-25 22:16:21,735 INFO data_manager: 股票元数据已刷新：主板 3490 只（其中已退市 297 只）
+2026-12-25 22:16:22,951 INFO data_manager: BaoStock 登录成功（累计 1 次，原因：session）
+login success!
+logout success!
+login success!
+logout success!
+login success!
+logout success!
+login success!
+logout success!
+login success!
+logout success!
+login success!
+logout success!
+login success!
+logout success!
+login success!
+timed out
+接收数据异常，请稍后再试。
+[Errno 104] Connection reset by peer
+接收数据异常，请稍后再试。
+[Errno 32] Broken pipe
+接收数据异常，请稍后再试。
+login success!
+logout success!
+login success!
+logout success!
+login success!
+logout success!
+login success!
+logout success!
+login success!
+logout success!
+login success!
+logout success!
+BaoStock query_history_k_data_plus 第 1 次请求失败：_BsQueryError: error_code=10001001 用户未登录
+BaoStock query_history_k_data_plus 第 1 次请求失败：_BsQueryError: error_code=10001001 用户未登录
+login success!
+logout failed!
+[Errno 9] Bad file descriptor
+接收数据异常，请稍后再试。
+login success!
+logout success!
+login success!
+logout failed!
+[Errno 9] Bad file descriptor
+接收数据异常，请稍后再试。
+login success!
+logout success!
+{"json": "/opt/vcp/reports/probe/probe_20261225_211646.json", "summary": "/opt/vcp/reports/probe/SUMMARY.md"}

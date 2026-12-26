@@ -1,0 +1,16 @@
+{
+  "n_codes": 20,
+  "compared_codes": 20,
+  "rows": 23480,
+  "mismatch_rows": 0,
+  "mismatch_ratio": 0.0,
+  "threshold": 0.001,
+  "ok": true,
+  "sources": {
+    "em": 0,
+    "sina": 20
+  },
+  "details": [],
+  "errors": [],
+  "seconds": 49.0
+}

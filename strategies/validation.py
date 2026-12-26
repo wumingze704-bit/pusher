@@ -85,8 +85,37 @@ def split_date(panel, start: int, end: int, ratio: float | None = None) -> int:
     return int(np.asarray(panel.dates)[idx])
 
 
+def sanitize_json(value):
+    """递归把 NaN / inf 换成 None（``NaN`` 不是合法 JSON，写入文件前必须清洗）。"""
+    if isinstance(value, dict):
+        return {key: sanitize_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_json(item) for item in value]
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (np.floating,)):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.bool_,)):
+        return bool(value)
+    return value
+
+
+def save_status(status: dict[str, dict], out_dir: Path | str | None = None) -> Path:
+    """写 ``STATUS.json``（数值里的 NaN / inf 写成 ``null``，保证是合法 JSON）。"""
+    folder = Path(default_dir() if out_dir is None else out_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "STATUS.json"
+    path.write_text(
+        json.dumps(sanitize_json(status), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
+    )
+    return path
+
+
 def load_status(out_dir: Path | str | None = None) -> dict[str, dict]:
-    """读取 ``STATUS.json``（不存在时返回空字典）。"""
+    """读取 ``STATUS.json``（不存在或不是合法 JSON 时返回空字典）。"""
     path = Path(default_dir() if out_dir is None else out_dir) / "STATUS.json"
     if not path.exists():
         return {}
@@ -95,15 +124,6 @@ def load_status(out_dir: Path | str | None = None) -> dict[str, dict]:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def save_status(status: dict[str, dict], out_dir: Path | str | None = None) -> Path:
-    """写 ``STATUS.json``。"""
-    folder = Path(default_dir() if out_dir is None else out_dir)
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / "STATUS.json"
-    path.write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
-    return path
 
 
 def _today_int() -> int:

@@ -348,6 +348,7 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 ## T20 替代策略库与策略切换
 
 - **状态**：✅ 代码、测试与服务器验证已完成（2026-12-26）：X1–X11 全部落地；X12 在 `/opt/vcp_strategies` 上运行 `strategy-validate all`（区间 20211103–20261226，13 分钟，峰值 734MB），结果 ✅0 / 🟡0 / ❌7（`reports/strategies/COMPARE.md`）；`config.ACTIVE_STRATEGIES` 保持 `("vcp",)`；交付说明见 `reports/T20_delivery.md`
+  - 2026-12-26 复核（第三轮）：修复 6 处与文档不一致 / 会让回测失败的缺陷（`dip_below` 成交价未夹在当天最高价内导致审计抛 `AuditError`、S4 回调低点窗口少 1 根、`STATUS.json` / `summary.json` 出现裸 `NaN`、`indicators.py` 不可达代码、`fb_relay` docstring 触发涨幅写错、`strategies` 包缺少 §8 列出的导出）；离线测试 693 passed；7 个策略 × 闸门开/关 + 多策略组合共 15 次全区间回测全部通过审计，结果见 **`docs/STRATEGY-BACKTEST.md`**（仍为 ✅0 / 🟡0 / ❌7，未调整任何参数）
 - **依赖**：T12、T13、T14（建议在系统测试通过之后）
 - **输入**：`docs/STRATEGIES.md`（全文）
 - **说明**：把策略改为可切换的插件，在 VCP 之外实现 6 个替代策略，接入回测、风险闸门、扫描和推送，按统一标准验证每个策略的状态（通过 / 观察 / 未通过）。

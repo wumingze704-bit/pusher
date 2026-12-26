@@ -1,0 +1,251 @@
+{
+  "vcp": {
+    "status": "未通过",
+    "validated_at": 20261226,
+    "versions_tested": 1,
+    "params": {
+      "D1_MAX": 0.35,
+      "DLAST_MAX": 0.08,
+      "DECAY_MAX": 0.85,
+      "ATR_RATIO_MAX": 0.75,
+      "VOL_RATIO_MAX": 0.7,
+      "RS_MIN_PCT": 70.0
+    },
+    "oos_start": 20241205,
+    "oos": {
+      "n_trades": 10,
+      "win_rate": 0.3,
+      "expectancy_r": -0.48162693047276317,
+      "profit_factor": 0.2196162769722764,
+      "expectancy_r_fee2": -0.44901775635408214,
+      "max_drawdown": 0.16851865443479486
+    },
+    "metrics": {
+      "is_n": 21,
+      "is_expectancy": -0.3314813407373538,
+      "is_profit_factor": 0.3755271586189121,
+      "oos_n": 10,
+      "oos_expectancy": -0.48162693047276317,
+      "oos_profit_factor": 0.2196162769722764,
+      "oos_pf": 0.2196162769722764,
+      "oos_expectancy_fee2": -0.44901775635408214,
+      "oos_profit_factor_fee2": 0.23377859216696079,
+      "max_drawdown": 0.16851865443479486,
+      "total_return": -0.13906763982113846,
+      "random_pct": 0.0,
+      "sensitivity_flag": true
+    }
+  },
+  "fb_relay": {
+    "status": "未通过",
+    "validated_at": 20261226,
+    "versions_tested": 1,
+    "params": {
+      "TRIGGER_PCT": 0.02,
+      "TAKE_PROFIT": 0.08,
+      "VOL_MIN": 1.5,
+      "ZT_MIN": 40,
+      "BAD_BOARD": 0.95
+    },
+    "oos_start": 20241205,
+    "oos": {
+      "n_trades": 14,
+      "win_rate": 0.2857142857142857,
+      "expectancy_r": -0.6233235815763507,
+      "profit_factor": 0.17720964184166252,
+      "expectancy_r_fee2": -0.6531531032160423,
+      "max_drawdown": 0.23808148070803625
+    },
+    "metrics": {
+      "is_n": 26,
+      "is_expectancy": -0.3146669062462687,
+      "is_profit_factor": 0.44268623474932756,
+      "oos_n": 14,
+      "oos_expectancy": -0.6233235815763507,
+      "oos_profit_factor": 0.17720964184166252,
+      "oos_pf": 0.17720964184166252,
+      "oos_expectancy_fee2": -0.6531531032160423,
+      "oos_profit_factor_fee2": 0.1363562639145792,
+      "max_drawdown": 0.23808148070803625,
+      "total_return": -0.21285561038903766,
+      "random_pct": null,
+      "sensitivity_flag": false
+    }
+  },
+  "zt_pullback": {
+    "status": "未通过",
+    "validated_at": 20261226,
+    "versions_tested": 1,
+    "params": {
+      "PULL_MIN": 0.3,
+      "PULL_MAX": 0.6,
+      "VOL_RATIO_MAX": 0.5,
+      "TAKE_PROFIT_COEF": 0.97,
+      "TIME_STOP": 8
+    },
+    "oos_start": 20241205,
+    "oos": {
+      "n_trades": 0,
+      "win_rate": 0.0,
+      "expectancy_r": 0.0,
+      "profit_factor": 0.0,
+      "expectancy_r_fee2": 0.0,
+      "max_drawdown": 0.02907515417007256
+    },
+    "metrics": {
+      "is_n": 5,
+      "is_expectancy": -0.8656055799799092,
+      "is_profit_factor": 0.0,
+      "oos_n": 0,
+      "oos_expectancy": 0.0,
+      "oos_profit_factor": 0.0,
+      "oos_pf": 0.0,
+      "oos_expectancy_fee2": 0.0,
+      "oos_profit_factor_fee2": 0.0,
+      "max_drawdown": 0.02907515417007256,
+      "total_return": -0.02606646395389156,
+      "random_pct": 100.0,
+      "sensitivity_flag": true
+    }
+  },
+  "momentum_pullback": {
+    "status": "未通过",
+    "validated_at": 20261226,
+    "versions_tested": 1,
+    "params": {
+      "R20P_MIN": 90.0,
+      "PULLBACK_MAX": 0.15,
+      "VOL_RATIO_MAX": 0.7,
+      "TRAIL_MA": 10
+    },
+    "oos_start": 20241205,
+    "oos": {
+      "n_trades": 0,
+      "win_rate": 0.0,
+      "expectancy_r": 0.0,
+      "profit_factor": 0.0,
+      "expectancy_r_fee2": 0.0,
+      "max_drawdown": 0.006979852680062959
+    },
+    "metrics": {
+      "is_n": 4,
+      "is_expectancy": -0.06578969302691845,
+      "is_profit_factor": 0.5676938620166991,
+      "oos_n": 0,
+      "oos_expectancy": 0.0,
+      "oos_profit_factor": 0.0,
+      "oos_pf": 0.0,
+      "oos_expectancy_fee2": 0.0,
+      "oos_profit_factor_fee2": 0.0,
+      "max_drawdown": 0.006979852680062959,
+      "total_return": -0.00520213731537611,
+      "random_pct": 100.0,
+      "sensitivity_flag": true
+    }
+  },
+  "box_breakout": {
+    "status": "未通过",
+    "validated_at": 20261226,
+    "versions_tested": 1,
+    "params": {
+      "BOX_DAYS": 30,
+      "WIDTH_MAX": 0.18,
+      "VOL_RATIO_MAX": 0.8,
+      "RS_MIN_PCT": 60.0
+    },
+    "oos_start": 20241205,
+    "oos": {
+      "n_trades": 18,
+      "win_rate": 0.16666666666666666,
+      "expectancy_r": -0.39185081182924253,
+      "profit_factor": 0.385387427016345,
+      "expectancy_r_fee2": -0.4136572450009555,
+      "max_drawdown": 0.12086983580812016
+    },
+    "metrics": {
+      "is_n": 15,
+      "is_expectancy": -0.2280665715491693,
+      "is_profit_factor": 0.5168088112244057,
+      "oos_n": 18,
+      "oos_expectancy": -0.39185081182924253,
+      "oos_profit_factor": 0.385387427016345,
+      "oos_pf": 0.385387427016345,
+      "oos_expectancy_fee2": -0.4136572450009555,
+      "oos_profit_factor_fee2": 0.3585490080090542,
+      "max_drawdown": 0.12086983580812016,
+      "total_return": -0.10718203920913916,
+      "random_pct": 0.0,
+      "sensitivity_flag": true
+    }
+  },
+  "panic_rebound": {
+    "status": "未通过",
+    "validated_at": 20261226,
+    "versions_tested": 1,
+    "params": {
+      "DROP_MAX": -0.15,
+      "RS_PRE_MIN": 70.0,
+      "TAKE_PROFIT": 0.1,
+      "TIME_STOP": 5
+    },
+    "oos_start": 20241205,
+    "oos": {
+      "n_trades": 6,
+      "win_rate": 0.3333333333333333,
+      "expectancy_r": 0.32859045607323734,
+      "profit_factor": 1.4782754706607246,
+      "expectancy_r_fee2": 0.2863067912294113,
+      "max_drawdown": 0.042779201212036044
+    },
+    "metrics": {
+      "is_n": 9,
+      "is_expectancy": 0.4831263633010912,
+      "is_profit_factor": 1.7485436112269528,
+      "oos_n": 6,
+      "oos_expectancy": 0.32859045607323734,
+      "oos_profit_factor": 1.4782754706607246,
+      "oos_pf": 1.4782754706607246,
+      "oos_expectancy_fee2": 0.2863067912294113,
+      "oos_profit_factor_fee2": 1.411489326768622,
+      "max_drawdown": 0.042779201212036044,
+      "total_return": 0.0632962465477711,
+      "random_pct": 100.0,
+      "sensitivity_flag": true
+    }
+  },
+  "breakout20": {
+    "status": "未通过",
+    "validated_at": 20261226,
+    "versions_tested": 1,
+    "params": {
+      "BREAKOUT_DAYS": 20,
+      "EXIT_DAYS": 10,
+      "RS_MIN_PCT": 80.0,
+      "ATR_MULT": 2.0
+    },
+    "oos_start": 20241205,
+    "oos": {
+      "n_trades": 0,
+      "win_rate": 0.0,
+      "expectancy_r": 0.0,
+      "profit_factor": 0.0,
+      "expectancy_r_fee2": 0.0,
+      "max_drawdown": 0.0
+    },
+    "metrics": {
+      "is_n": 0,
+      "is_expectancy": 0.0,
+      "is_profit_factor": 0.0,
+      "oos_n": 0,
+      "oos_expectancy": 0.0,
+      "oos_profit_factor": 0.0,
+      "oos_pf": 0.0,
+      "oos_expectancy_fee2": 0.0,
+      "oos_profit_factor_fee2": 0.0,
+      "max_drawdown": 0.0,
+      "total_return": 0.0,
+      "random_pct": 100.0,
+      "sensitivity_flag": false
+    }
+  }
+}

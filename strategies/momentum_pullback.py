@@ -130,13 +130,13 @@ class MomentumPullbackStrategy:
             return None
         look = int(p.HIGH_LOOKBACK)
         highs = np.asarray(s.high[t - look + 1 : t + 1, j], dtype=np.float64)
-        lows4 = np.asarray(s.low[t - 3 : t + 1, j], dtype=np.float64)
-        if highs.size < look or not np.isfinite(highs).all() or not np.isfinite(lows4).all():
+        lows5 = np.asarray(s.low[t - 4 : t + 1, j], dtype=np.float64)  # §5 S4：L[t−4..t]
+        if highs.size < look or not np.isfinite(highs).all() or not np.isfinite(lows5).all():
             return None
         top_idx = int(np.argmax(highs))
         if top_idx > look - 1 - int(p.HIGH_MIN_AGED_DAYS):
             return None  # 近 10 日最高价出现在 3 天以内 → 回踩还没走完
-        top, bottom = float(highs.max()), float(lows4.min())
+        top, bottom = float(highs.max()), float(lows5.min())
         if top <= 0.0:
             return None
         depth = (top - bottom) / top

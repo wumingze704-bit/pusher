@@ -1,0 +1,87 @@
+{
+  "start": 20260921,
+  "end": 20261224,
+  "n_days": 63,
+  "initial_capital": 20000.0,
+  "final_equity": 20000.0,
+  "total_return": 0.0,
+  "annual_return": 0.0,
+  "max_drawdown": 0.0,
+  "exposure": 0.0,
+  "n_signals": 0,
+  "n_signals_filled": 0,
+  "fee_to_pnl_ratio": NaN,
+  "skipped": {
+    "参考股数为0": 0,
+    "现金不足": 0,
+    "持仓已满": 0,
+    "闸门暂停": 0
+  },
+  "skipped_total": 0,
+  "signal_stats": {
+    "n": 0,
+    "win_rate": 0.0,
+    "expectancy_r": 0.0,
+    "profit_factor": 0.0
+  },
+  "zero_share": {
+    "n_signals": 0,
+    "ratio_of_signals": 0.0,
+    "price_distribution": {
+      "n": 0,
+      "min": NaN,
+      "p25": NaN,
+      "median": NaN,
+      "p75": NaN,
+      "max": NaN
+    },
+    "shadow_stats": {
+      "n": 0,
+      "win_rate": 0.0,
+      "expectancy_r": 0.0,
+      "profit_factor": 0.0
+    },
+    "other_shadow_stats": {
+      "n": 0,
+      "win_rate": 0.0,
+      "expectancy_r": 0.0,
+      "profit_factor": 0.0
+    }
+  },
+  "regime": {
+    "days": {
+      "正常": 9,
+      "减半": 3,
+      "暂停": 51
+    },
+    "rules": {
+      "宽度偏弱": 54,
+      "宽度极弱": 41,
+      "恐慌": 10,
+      "波动放大": 24,
+      "趋势破坏": 51
+    }
+  },
+  "biases": [
+    "同一天多个信号触发时，回测按 score 顺序成交，实盘是先触发先成交。",
+    "日线无法模拟盘中的价格路径（R8 已把影响降到最低）。",
+    "分红税没有计入，影响很小。",
+    "各券商条件单在开盘时的触发方式不同。",
+    "假设全部成交，不模拟部分成交。成交额下限为 5,000 万，单笔订单金额很小，影响可以忽略。",
+    "开盘卖出按开盘价成交，不计滑点（开盘集合竞价按单一价格成交）。",
+    "闸门阈值是事先设定的，可用于检验的大幅下跌样本只有几次。",
+    "回测区间最后一天不入场（无法满足 T+1）。"
+  ],
+  "n_trades": 0,
+  "win_rate": 0.0,
+  "avg_win_pct": 0.0,
+  "avg_loss_pct": 0.0,
+  "payoff_ratio": 0.0,
+  "profit_factor": 0.0,
+  "expectancy_r": 0.0,
+  "max_consec_losses": 0,
+  "avg_hold_days": 0.0,
+  "total_fees": 0.0,
+  "total_pnl": 0.0,
+  "exit_reasons": {}
+}

@@ -1,0 +1,31 @@
+{
+  "start": 20211102,
+  "end": 20261224,
+  "limit": 20,
+  "codes_total": 20,
+  "codes_processed": 20,
+  "codes_done": 20,
+  "rows": 23480,
+  "file_mb": 0.46,
+  "gbase_codes": 20,
+  "retry": [],
+  "failed": [],
+  "logins": 3,
+  "relogins": 0,
+  "requests": 24,
+  "warnings": [
+    "代码 000005 连续两次返回相同的不完整历史（期望 603 行，实得 604 行），已接受",
+    "代码 000023 连续两次返回相同的不完整历史（期望 690 行，实得 691 行），已接受"
+  ],
+  "cross_check": {
+    "ok": null,
+    "skipped": "trial"
+  },
+  "adjust_check": {
+    "ok": null,
+    "skipped": "trial"
+  },
+  "seconds": 121.8,
+  "rss_mb": 107.5,
+  "wall_seconds": 123.0
+}

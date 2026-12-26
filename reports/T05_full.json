@@ -1,0 +1,72 @@
+{
+  "start": 20211102,
+  "end": 20261224,
+  "limit": null,
+  "codes_total": 3351,
+  "codes_processed": 0,
+  "codes_done": 3351,
+  "rows": 3962252,
+  "file_mb": 71.69,
+  "gbase_codes": 3351,
+  "retry": [],
+  "failed": [],
+  "logins": 2,
+  "relogins": 0,
+  "requests": 2,
+  "warnings": [],
+  "cross_check": {
+    "n_codes": 100,
+    "compared_codes": 100,
+    "rows": 117484,
+    "mismatch_rows": 0,
+    "mismatch_ratio": 0.0,
+    "threshold": 0.001,
+    "ok": true,
+    "sources": {
+      "em": 0,
+      "sina": 100
+    },
+    "details": [],
+    "errors": []
+  },
+  "adjust_check": {
+    "ok": true,
+    "max_rel_err": 1.466202086613721e-06,
+    "threshold": 0.002,
+    "codes": [
+      {
+        "code": 600519,
+        "rows": 1250,
+        "max_rel_err": 4.9e-07
+      },
+      {
+        "code": 1,
+        "rows": 1250,
+        "max_rel_err": 5e-07
+      },
+      {
+        "code": 600036,
+        "rows": 1250,
+        "max_rel_err": 5.4e-07
+      },
+      {
+        "code": 2594,
+        "rows": 1250,
+        "max_rel_err": 1.47e-06
+      },
+      {
+        "code": 564,
+        "rows": 1242,
+        "max_rel_err": 6e-07
+      },
+      {
+        "code": 600734,
+        "rows": 1218,
+        "max_rel_err": 1.6e-07
+      }
+    ]
+  },
+  "seconds": 348.0,
+  "rss_mb": 305.0,
+  "wall_seconds": 348.0
+}

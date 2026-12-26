@@ -1,0 +1,12 @@
+2026-12-25 22:22:51,854 INFO data_manager: BaoStock 登录成功（累计 1 次，原因：session）
+2026-12-25 22:22:54,187 INFO data_manager: 交易日历已刷新（来源 baostock，交易日 1700 个，覆盖到 20261231）
+2026-12-25 22:22:54,651 INFO data_manager: BaoStock 登录成功（累计 2 次，原因：session）
+2026-12-25 22:23:32,481 INFO data_manager: 股票元数据已刷新：主板 3490 只（其中已退市 297 只）
+2026-12-25 22:23:56,145 INFO data_manager: BaoStock 登录成功（累计 3 次，原因：session）
+login success!
+logout success!
+login success!
+logout success!
+login success!
+logout success!
+{"json": "/opt/vcp/reports/probe/probe_20261225_212404.json", "summary": "/opt/vcp/reports/probe/SUMMARY.md"}

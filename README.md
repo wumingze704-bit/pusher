@@ -101,6 +101,17 @@ python main.py backtest --start 20220101 --end 20251231 --robust --push
 **没有根据以上结论修改任何参数**；`config.py` 保持默认值（`REGIME_ENABLED=True`、`MIN_STOP_PCT=0.04`、
 `ONE_LOT_RISK_CAP=0.025`）。本样本只有 33 笔已成交交易，统计上属于小样本，结论仅供参考，不构成投资建议。
 
+### 各策略的回测结果
+
+7 个策略（S1 VCP + S2–S7 替代策略）在真实库上的全区间回测结果见
+[`docs/STRATEGY-BACKTEST.md`](docs/STRATEGY-BACKTEST.md)：每个策略一份「闸门开 / 关」对照
+（信号数、成交、胜率、期望 R、Profit Factor、最大回撤、费用、闸门天数），以及 2026-12-26 复核时修掉的 6 处缺陷。
+
+```bash
+python main.py backtest --start 20211103 --end 20261227 --strategy <名称>|all   # 加 --no-regime 为关闸对照
+python main.py strategy-list                                                   # 各策略的验证状态与是否启用
+```
+
 ## 6. 关键参数（`config.py`，详见 DESIGN_SPEC §9）
 
 | 参数 | 默认值 | 说明 |

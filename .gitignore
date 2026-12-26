@@ -1,8 +1,9 @@
-# 数据、日志、回测报告与密钥（DESIGN_SPEC §2.2）
-data/
+# 日志与密钥（DESIGN_SPEC §2.2）；data/ 与 reports/ 入库（20261226 起）
 logs/
-reports/
 .env
+data/.lock
+# 服务器访问方式：T01 约定「仅本地记录、不入库」
+reports/SERVER.md
 
 # Python
 __pycache__/

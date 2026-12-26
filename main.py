@@ -432,8 +432,9 @@ def _write_backtest_report(res) -> Path:
     out = Path(config.PATHS.report_dir) / f"bt_{stamp}"
     out.mkdir(parents=True, exist_ok=True)
     dump = {"ensure_ascii": False, "indent": 2, "default": _json_default}
-    (out / "summary.json").write_text(json.dumps(res.summary, **dump), encoding="utf-8")
-    (out / "audit.json").write_text(json.dumps(res.audit or {}, **dump), encoding="utf-8")
+    # 报告里的 NaN / inf 一律写成 null，保证输出是合法 JSON（0 笔交易时 fee_to_pnl_ratio 可能是 NaN）
+    (out / "summary.json").write_text(json.dumps(sv.sanitize_json(res.summary), **dump), encoding="utf-8")
+    (out / "audit.json").write_text(json.dumps(sv.sanitize_json(res.audit or {}), **dump), encoding="utf-8")
     for name, frame in (
         ("trades.csv", res.trades),
         ("equity.csv", res.equity),
@@ -444,7 +445,7 @@ def _write_backtest_report(res) -> Path:
         frame.to_csv(out / name, index=False, encoding="utf-8-sig")
     if res.robustness is not None:
         (out / "robustness.md").write_text(ve.robustness_md(res.robustness), encoding="utf-8")
-        (out / "robustness.json").write_text(json.dumps(res.robustness, **dump), encoding="utf-8")
+        (out / "robustness.json").write_text(json.dumps(sv.sanitize_json(res.robustness), **dump), encoding="utf-8")
     return out
 
 

@@ -1,0 +1,95 @@
+{
+  "strategy": "breakout20",
+  "regime_on": false,
+  "start": 20211103,
+  "end": 20261227,
+  "exit_code": 0,
+  "seconds": 27.0,
+  "summary": {
+    "max_drawdown": 0.9440862346333344,
+    "avg_win_pct": 0.21019488268204967,
+    "win_rate": 0.14391143911439114,
+    "signal_stats": {
+      "n": 47458,
+      "win_rate": 0.1827721353617936,
+      "expectancy_r": -0.2016215240051429,
+      "profit_factor": 0.7149373837093062
+    },
+    "fee_to_pnl_ratio": 0.1610370864561316,
+    "final_equity": 1294.8448122208447,
+    "payoff_ratio": 2.144795013958605,
+    "n_days": 1250,
+    "start": 20211103,
+    "exposure": 0.6976,
+    "end": 20261225,
+    "profit_factor": 0.4300578995300365,
+    "n_signals": 117215,
+    "avg_loss_pct": -0.09800231785045845,
+    "total_return": -0.9352577593889577,
+    "skipped_total": 99510,
+    "annual_return": -0.4241154259351574,
+    "n_trades": 271,
+    "expectancy_r": -0.5817476895969613,
+    "total_fees": 3012.2236931497496,
+    "zero_share": {
+      "n_signals": 2410,
+      "ratio_of_signals": 0.02056050846734633,
+      "price_distribution": {
+        "n": 2410,
+        "min": 3.05,
+        "p25": 6.21,
+        "median": 8.26,
+        "p75": 10.75,
+        "max": 94.44
+      },
+      "shadow_stats": {
+        "n": 2410,
+        "win_rate": 0.15145228215767634,
+        "expectancy_r": -0.4210831114811333,
+        "profit_factor": 0.4530468011393882
+      },
+      "other_shadow_stats": {
+        "n": 45048,
+        "win_rate": 0.18444770023086485,
+        "expectancy_r": -0.1898806603526581,
+        "profit_factor": 0.7302603592404858
+      }
+    },
+    "initial_capital": 20000.0,
+    "avg_hold_days": 8.195571955719558,
+    "max_consec_losses": 33,
+    "regime": {
+      "days": {
+        "正常": 1250,
+        "减半": 0,
+        "暂停": 0
+      },
+      "rules": {},
+      "n_rule_keys": 0
+    },
+    "total_pnl": -18705.15518777915,
+    "exit_reasons": {
+      "止损": 188,
+      "跌破新低": 44,
+      "收盘破位": 39
+    },
+    "n_signals_filled": 47458,
+    "skipped": {
+      "参考股数为0": 2410,
+      "现金不足": 11177,
+      "持仓已满": 85923,
+      "闸门暂停": 0
+    }
+  },
+  "audit": {
+    "ok": true,
+    "keys": [
+      "checked_equity_days",
+      "checked_trades",
+      "ok",
+      "r6_dates",
+      "r6_sampled"
+    ]
+  },
+  "report_dir": "bt_20261226_111738"
+}

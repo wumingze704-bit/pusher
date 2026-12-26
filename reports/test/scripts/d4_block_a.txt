@@ -1,0 +1,137 @@
+
+
+# ---------------------------------------------------------------------------
+# 每日快照：腾讯适配器、数据源链与 BaoStock 兜底（T07A / D§8、D§10）
+# ---------------------------------------------------------------------------
+
+_TX_URL: str = "https://qt.gtimg.cn/q="
+_HTTP_UA: str = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122 Safari/537.36"
+)
+
+
+def _quote_symbol(code: int) -> str:
+    """600000 → ``sh600000``；000001 → ``sz000001``。"""
+    return ("sh" if str(int(code)).startswith("6") else "sz") + f"{int(code):06d}"
+
+
+def _tx_stamp_ok(stamp: object, today: int) -> bool:
+    """腾讯时间戳 ``yyyymmddHHMMSS`` 是否为 ``today`` 日 15:00 之后。"""
+    text = str(stamp or "").strip()
+    return len(text) >= 12 and text[:8] == str(int(today)) and text[8:12] >= "1500"
+
+
+def _empty_snapshot() -> pd.DataFrame:
+    """空的快照表（标准列）。"""
+    return pd.DataFrame({col: pd.Series([], dtype="float64") for col in SNAPSHOT_COLUMNS})
+
+
+def snapshot_from_rows(rows: list[dict], today: int) -> pd.DataFrame:
+    """把标准行（元、股）组成快照表：只保留主板、剔除停牌、按 code 升序。"""
+    if not rows:
+        return _empty_snapshot()
+    frame = pd.DataFrame(rows)
+    frame["date"] = np.full(len(frame), int(today), dtype=np.int32)
+    frame["is_st"] = frame["name"].map(_is_st_name).astype(np.int8)
+    frame["code"] = pd.to_numeric(frame["code"], errors="coerce").fillna(0).astype(np.int64)
+    keep = np.fromiter((is_main_board(int(c)) for c in frame["code"]), dtype=bool, count=len(frame))
+    traded = (frame["volume"].to_numpy(np.float64) > 0) & (frame["close"].to_numpy(np.float64) > 0)
+    frame = frame.loc[keep & traded].copy()
+    frame["code"] = frame["code"].astype(np.int32)
+    frame = frame.loc[:, list(SNAPSHOT_COLUMNS)]
+    return frame.sort_values("code", kind="stable").reset_index(drop=True)
+
+
+def parse_tx_quotes(text: str, today: int) -> pd.DataFrame:
+    """腾讯行情原始响应 → 标准列（手 → 股、万元 → 元；剔除停牌与主板之外的代码）。
+
+    字段位置（已用真实响应与 BaoStock 的 D 日数据逐项核对）：
+    1 名称、2 代码、3 现价、4 昨收、5 今开、6 成交量（手）、30 时间（yyyymmddHHMMSS）、
+    33 最高、34 最低、37 成交额（万元）。有成交的股票时间戳不是 ``today`` 日 15:00 之后时
+    抛出 ``DataIntegrityError``（D§8）。
+    """
+    rows: list[dict] = []
+    stale = 0
+    for line in str(text or "").splitlines():
+        if "~" not in line or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        parts = value.strip().strip('";').split("~")
+        if len(parts) < 38:
+            continue
+        code_text = parts[2].strip() or key.strip().removeprefix("v_")[-6:]
+        if not code_text.isdigit():
+            continue
+        try:
+            close, preclose, open_ = float(parts[3]), float(parts[4]), float(parts[5])
+            volume_hands = float(parts[6])
+            high, low, amount_wan = float(parts[33]), float(parts[34]), float(parts[37])
+        except (TypeError, ValueError):
+            continue
+        if volume_hands <= 0 or close <= 0:
+            continue  # 停牌 / 无成交
+        if not _tx_stamp_ok(parts[30], today):
+            stale += 1
+            continue
+        rows.append(
+            {
+                "code": int(code_text), "name": parts[1].strip(), "open": open_, "high": high, "low": low,
+                "close": close, "preclose": preclose, "volume": volume_hands * 100.0, "amount": amount_wan * 10000.0,
+            }
+        )
+    if stale:
+        raise DataIntegrityError(f"腾讯行情有 {stale} 只股票的时间戳不是 {today} 日 15:00 之后")
+    return snapshot_from_rows(rows, int(today))
+
+
+def _http_get_checked(url: str, headers: dict | None = None) -> requests.Response:
+    """带超时与重试的 HTTP GET（§2.3：重试 config.RETRIES 次，退避 2s/4s/8s）。"""
+    retries = int(config.RETRIES)
+    last_error = ""
+    for attempt in range(retries + 1):
+        if attempt:
+            _sleep(float(2 ** attempt))
+        try:
+            response = requests.get(
+                url, headers={"User-Agent": _HTTP_UA, **(headers or {})}, timeout=config.HTTP_TIMEOUT
+            )
+        except Exception as exc:  # noqa: BLE001 - 任何异常都按请求失败重试
+            last_error = _short_error(exc)
+            logger.warning("HTTP 请求第 %d 次失败：%s", attempt + 1, last_error)
+            continue
+        if response.status_code != 200:
+            last_error = f"HTTP {response.status_code}"
+            logger.warning("HTTP 请求第 %d 次返回 %s", attempt + 1, last_error)
+            continue
+        return response
+    raise DataSourceError(f"HTTP 请求失败（{url.split('?')[0]}）：{last_error}")
+
+
+def fetch_snapshot_tx(today: int) -> pd.DataFrame:
+    """腾讯全市场快照适配器（D§8）：每批 ``config.TX_BATCH`` 只、间隔 ``config.TX_INTERVAL`` 秒。"""
+    started = time.perf_counter()
+    codes = _active_codes(_load_meta(), int(today), int(today))
+    if not codes:
+        raise DataSourceError("腾讯快照：没有可请求的主板代码（meta 为空）")
+    batch = max(int(config.TX_BATCH), 1)
+    frames: list[pd.DataFrame] = []
+    for i in range(0, len(codes), batch):
+        if i:
+            _sleep(float(config.TX_INTERVAL))
+        group = codes[i:i + batch]
+        response = _http_get_checked(_TX_URL + ",".join(_quote_symbol(c) for c in group))
+        response.encoding = "gbk"
+        frames.append(parse_tx_quotes(response.text, int(today)))
+    snap = pd.concat(frames, ignore_index=True) if frames else _empty_snapshot()
+    snap = snap.drop_duplicates("code", keep="last").sort_values("code", kind="stable").reset_index(drop=True)
+    if len(snap) == 0:
+        raise DataSourceError("腾讯快照没有可用的主板股票")
+    logger.info(
+        "腾讯快照已获取：主板有成交 %d 只，耗时 %.2f 秒（日期 %d）", len(snap), time.perf_counter() - started, int(today)
+    )
+    return snap
+
+
+def estimate_bs_minutes(n_codes: int) -> float:
+    """BaoStock 全市场拉取的估算耗时（分钟）：``n_codes × BS_SEC_PER_CODE / 60``（D§10）。"""
+    return float(int(n_codes)) * float(config.BS_SEC_PER_CODE) / 60.0

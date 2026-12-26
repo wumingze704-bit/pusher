@@ -1,0 +1,90 @@
+2026-12-25 22:30:26,150 INFO data_manager: BaoStock 登录成功（累计 1 次，原因：session）
+2026-12-25 22:30:30,206 INFO data_manager: 交易日历已刷新（来源 baostock，交易日 1700 个，覆盖到 20261231）
+2026-12-25 22:30:30,377 INFO data_manager: BaoStock 登录成功（累计 2 次，原因：session）
+2026-12-25 22:31:19,104 INFO data_manager: 股票元数据已刷新：主板 3490 只（其中已退市 297 只）
+2026-12-25 22:31:19,107 INFO data_manager: 冷启动：目标 50 只（20211103–20261225），已完成 0 只，本次待处理 50 只
+2026-12-25 22:31:19,267 INFO data_manager: BaoStock 登录成功（累计 3 次，原因：session）
+2026-12-25 22:31:29,734 WARNING data_manager: BaoStock query_history_k_data_plus 第 1 次请求失败：_BsQueryError: error_code=10001001 用户未登录
+2026-12-25 22:31:31,263 INFO data_manager: BaoStock 登录成功（累计 4 次，原因：query_history_k_data_plus 重试（_BsQueryError: error_code=10001001 用户未登录））
+2026-12-25 22:34:05,837 INFO data_manager: 冷启动批次 0000：完成 50 只（累计 50），本批待重试 0 只
+2026-12-25 22:34:11,115 WARNING data_manager: 跨源核对 em 接口失败（000002）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:34:13,667 WARNING data_manager: 跨源核对 em 接口失败（000004）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+/opt/vcp/.venv/lib/python3.12/site-packages/akshare/stock/quote/stock_zh_a_sina.py:227: UserWarning: 新浪财经没有 sz000004 的股本数据（通常是已退市的股票），outstanding_share 与 turnover 为空
+  warnings.warn(
+2026-12-25 22:34:19,217 WARNING data_manager: 跨源核对 em 接口失败（000005）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+/opt/vcp/.venv/lib/python3.12/site-packages/akshare/stock/quote/stock_zh_a_sina.py:227: UserWarning: 新浪财经没有 sz000005 的股本数据（通常是已退市的股票），outstanding_share 与 turnover 为空
+  warnings.warn(
+2026-12-25 22:34:22,008 WARNING data_manager: 跨源核对 em 接口失败（000006）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:34:25,804 WARNING data_manager: 跨源核对 em 接口失败（000007）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:34:31,092 WARNING data_manager: 跨源核对 em 接口失败（000008）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:34:44,750 WARNING data_manager: 跨源核对 em 接口失败（000009）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:34:47,355 WARNING data_manager: 跨源核对 em 接口失败（000010）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:34:52,004 WARNING data_manager: 跨源核对 em 接口失败（000011）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:34:56,446 WARNING data_manager: 跨源核对 em 接口失败（000012）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:35:07,377 WARNING data_manager: 跨源核对 sina 接口失败（000012）：ReadTimeout: HTTPSConnectionPool(host='stock.finance.sina.com.cn', port=443): Read timed out. (read timeout=10)
+2026-12-25 22:35:08,428 WARNING data_manager: 跨源核对 em 接口失败（000014）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:35:12,901 WARNING data_manager: 跨源核对 em 接口失败（000016）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+/opt/vcp/.venv/lib/python3.12/site-packages/akshare/stock/quote/stock_zh_a_sina.py:227: UserWarning: 新浪财经没有 sz000016 的股本数据（通常是已退市的股票），outstanding_share 与 turnover 为空
+  warnings.warn(
+2026-12-25 22:35:16,633 WARNING data_manager: 跨源核对 em 接口失败（000017）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:35:22,156 WARNING data_manager: 跨源核对 em 接口失败（000019）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:35:31,705 WARNING data_manager: 跨源核对 em 接口失败（000020）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:35:33,801 WARNING data_manager: 跨源核对 em 接口失败（000021）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:35:37,801 WARNING data_manager: 跨源核对 em 接口失败（000023）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+/opt/vcp/.venv/lib/python3.12/site-packages/akshare/stock/quote/stock_zh_a_sina.py:227: UserWarning: 新浪财经没有 sz000023 的股本数据（通常是已退市的股票），outstanding_share 与 turnover 为空
+  warnings.warn(
+2026-12-25 22:35:41,955 WARNING data_manager: 跨源核对 em 接口失败（000025）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:35:43,964 WARNING data_manager: 跨源核对 em 接口失败（000026）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:35:48,547 WARNING data_manager: 跨源核对 em 接口失败（000027）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:35:50,969 WARNING data_manager: 跨源核对 em 接口失败（000028）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:35:53,414 WARNING data_manager: 跨源核对 em 接口失败（000029）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:35:57,838 WARNING data_manager: 跨源核对 em 接口失败（000030）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:35:59,897 WARNING data_manager: 跨源核对 em 接口失败（000031）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:36:03,996 WARNING data_manager: 跨源核对 em 接口失败（000032）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:36:07,335 WARNING data_manager: 跨源核对 em 接口失败（000034）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:36:09,475 WARNING data_manager: 跨源核对 em 接口失败（000035）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:36:13,117 WARNING data_manager: 跨源核对 em 接口失败（000036）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:36:17,095 WARNING data_manager: 跨源核对 em 接口失败（000037）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:36:20,254 WARNING data_manager: 跨源核对 em 接口失败（000038）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+/opt/vcp/.venv/lib/python3.12/site-packages/akshare/stock/quote/stock_zh_a_sina.py:227: UserWarning: 新浪财经没有 sz000038 的股本数据（通常是已退市的股票），outstanding_share 与 turnover 为空
+  warnings.warn(
+2026-12-25 22:36:22,501 WARNING data_manager: 跨源核对 em 接口失败（000039）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:36:27,560 WARNING data_manager: 跨源核对 em 接口失败（000040）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+/opt/vcp/.venv/lib/python3.12/site-packages/akshare/stock/quote/stock_zh_a_sina.py:227: UserWarning: 新浪财经没有 sz000040 的股本数据（通常是已退市的股票），outstanding_share 与 turnover 为空
+  warnings.warn(
+2026-12-25 22:36:29,933 WARNING data_manager: 跨源核对 em 接口失败（000042）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:36:32,002 WARNING data_manager: 跨源核对 em 接口失败（000045）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:36:34,116 WARNING data_manager: 跨源核对 em 接口失败（000046）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+/opt/vcp/.venv/lib/python3.12/site-packages/akshare/stock/quote/stock_zh_a_sina.py:227: UserWarning: 新浪财经没有 sz000046 的股本数据（通常是已退市的股票），outstanding_share 与 turnover 为空
+  warnings.warn(
+2026-12-25 22:36:37,154 WARNING data_manager: 跨源核对 em 接口失败（000048）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:36:42,712 WARNING data_manager: 跨源核对 em 接口失败（000049）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:36:46,675 WARNING data_manager: 跨源核对 em 接口失败（000050）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:36:49,149 WARNING data_manager: 跨源核对 em 接口失败（000055）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:36:51,406 WARNING data_manager: 跨源核对 em 接口失败（000056）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:36:54,486 WARNING data_manager: 跨源核对 em 接口失败（000058）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:36:56,481 WARNING data_manager: 跨源核对 em 接口失败（000059）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:37:00,124 WARNING data_manager: 跨源核对 em 接口失败（000060）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:37:03,184 WARNING data_manager: 跨源核对 em 接口失败（000061）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:37:05,162 WARNING data_manager: 跨源核对 em 接口失败（000062）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:37:07,653 WARNING data_manager: 跨源核对 em 接口失败（000063）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:37:09,639 WARNING data_manager: 跨源核对 em 接口失败（000065）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:37:13,545 WARNING data_manager: 跨源核对 em 接口失败（000066）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:37:16,770 WARNING data_manager: 跨源核对 em 接口失败（000068）：Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。
+2026-12-25 22:37:21,097 INFO data_manager: 跨源核对通过：49 只 / 57594 行，不一致 0 行（0.0000%），数据源 {'em': 1, 'sina': 48}
+2026-12-25 22:37:21,571 INFO data_manager: BaoStock 登录成功（累计 5 次，原因：session）
+2026-12-25 22:37:37,020 ERROR data_manager: 复权校验未通过：最大相对误差 0.0000（阈值 0.2%），明细：[{'code': 600519, 'rows': 0, 'max_rel_err': None, 'error': '库中没有该股票'}, {'code': 1, 'rows': 1250, 'max_rel_err': 5e-07}, {'code': 600036, 'rows': 0, 'max_rel_err': None, 'error': '库中没有该股票'}, {'code': 39, 'rows': 1250, 'max_rel_err': 4.9e-07}, {'code': 34, 'rows': 1250, 'max_rel_err': 6.3e-07}, {'code': 28, 'rows': 1250, 'max_rel_err': 5.3e-07}]
+2026-12-25 22:37:37,021 INFO data_manager: 冷启动完成：58844 行，1.16MB，retry 0 只，failed 0 只，重新登录 1 次，耗时 431.3 秒
+login success!
+logout success!
+login success!
+logout success!
+login success!
+logout failed!
+[Errno 9] Bad file descriptor
+接收数据异常，请稍后再试。
+login success!
+logout success!
+login success!
+logout success!
+{"codes": null, "rows": 58844, "failed": [], "retry": [], "relogins": 1, "file_mb": 1.16, "seconds": 431.3, "done": null}

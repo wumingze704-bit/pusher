@@ -1,0 +1,17 @@
+# VCP 收盘扫描 —— 东京服务器 crontab（DESIGN_SPEC §6.3）
+#
+# 服务器时区为 Asia/Tokyo；中日两国都没有夏令时，时差固定 1 小时：
+#   北京时间 16:30 主任务（daily）        = 东京时间 17:30
+#   北京时间 18:15 补跑 + 每日抽检（catchup） = 东京时间 19:15
+#   北京时间 周六 10:00 全量对账（reconcile）= 东京时间 周六 11:00
+#
+# 安装（会覆盖当前用户的 crontab，先备份：crontab -l > ~/crontab.bak）：
+#   crontab deploy/crontab.txt
+# 查看日志： tail -f /opt/vcp/logs/cron.log
+
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+30 17 * * 1-5  cd /opt/vcp && .venv/bin/python main.py daily     >> logs/cron.log 2>&1
+15 19 * * 1-5  cd /opt/vcp && .venv/bin/python main.py catchup   >> logs/cron.log 2>&1
+0  11 * * 6    cd /opt/vcp && .venv/bin/python main.py reconcile >> logs/cron.log 2>&1

@@ -1,0 +1,8 @@
+{
+  "rows": 4250000,
+  "plain_mb": 74.04,
+  "delta_mb": 63.48,
+  "plain_write_seconds": 4.19,
+  "delta_write_seconds": 4.03,
+  "read_three_columns_seconds": 0.02
+}

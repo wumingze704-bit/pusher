@@ -1,0 +1,103 @@
+{
+  "strategy": "box_breakout",
+  "regime_on": true,
+  "start": 20211103,
+  "end": 20261227,
+  "exit_code": 0,
+  "seconds": 32.4,
+  "summary": {
+    "exposure": 0.1904,
+    "payoff_ratio": 1.3636905900719074,
+    "n_trades": 33,
+    "n_days": 1250,
+    "fee_to_pnl_ratio": 0.20423347280253154,
+    "avg_hold_days": 10.666666666666666,
+    "total_pnl": -1915.932096553356,
+    "max_consec_losses": 8,
+    "skipped_total": 52,
+    "avg_win_pct": 0.06905008079171032,
+    "avg_loss_pct": -0.05063471237127867,
+    "exit_reasons": {
+      "跌破MA20": 21,
+      "止损": 8,
+      "跌破MA10": 4
+    },
+    "signal_stats": {
+      "n": 60,
+      "win_rate": 0.25,
+      "expectancy_r": -0.2858175485654325,
+      "profit_factor": 0.3792400652179592
+    },
+    "regime": {
+      "days": {
+        "正常": 490,
+        "减半": 207,
+        "暂停": 553
+      },
+      "rules": {
+        "宽度偏弱": 685,
+        "趋势破坏": 424,
+        "宽度极弱": 369,
+        "波动放大": 158,
+        "恐慌": 152,
+        "影子回撤": 50,
+        "连续止损": 7
+      },
+      "n_rule_keys": 51
+    },
+    "win_rate": 0.24242424242424243,
+    "profit_factor": 0.46291401632171914,
+    "zero_share": {
+      "n_signals": 1,
+      "ratio_of_signals": 0.005780346820809248,
+      "price_distribution": {
+        "n": 1,
+        "min": 121.17,
+        "p25": 121.17,
+        "median": 121.17,
+        "p75": 121.17,
+        "max": 121.17
+      },
+      "shadow_stats": {
+        "n": 1,
+        "win_rate": 0.0,
+        "expectancy_r": -0.27428276916519045,
+        "profit_factor": 0.0
+      },
+      "other_shadow_stats": {
+        "n": 59,
+        "win_rate": 0.2542372881355932,
+        "expectancy_r": -0.28601305330102983,
+        "profit_factor": 0.38304309478174353
+      }
+    },
+    "end": 20261225,
+    "n_signals_filled": 60,
+    "start": 20211103,
+    "annual_return": -0.020096627203850304,
+    "total_return": -0.09579660482766827,
+    "total_fees": 391.29746573292704,
+    "skipped": {
+      "参考股数为0": 1,
+      "现金不足": 0,
+      "持仓已满": 29,
+      "闸门暂停": 22
+    },
+    "final_equity": 18084.067903446634,
+    "max_drawdown": 0.11102948778407573,
+    "n_signals": 173,
+    "initial_capital": 20000.0,
+    "expectancy_r": -0.281882930477943
+  },
+  "audit": {
+    "ok": true,
+    "keys": [
+      "checked_equity_days",
+      "checked_trades",
+      "ok",
+      "r6_dates",
+      "r6_sampled"
+    ]
+  },
+  "report_dir": "bt_20261226_111456"
+}

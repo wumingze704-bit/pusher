@@ -1,0 +1,97 @@
+{
+  "strategy": "momentum_pullback",
+  "regime_on": false,
+  "start": 20211103,
+  "end": 20261227,
+  "exit_code": 0,
+  "seconds": 13.7,
+  "summary": {
+    "n_days": 1250,
+    "payoff_ratio": 3.1625951483880748,
+    "signal_stats": {
+      "n": 2937,
+      "win_rate": 0.18113721484508002,
+      "expectancy_r": -0.10756240892399208,
+      "profit_factor": 0.7311605384137096
+    },
+    "total_pnl": -14500.415079144872,
+    "total_return": -0.725020753957244,
+    "start": 20211103,
+    "regime": {
+      "days": {
+        "正常": 1250,
+        "减半": 0,
+        "暂停": 0
+      },
+      "rules": {},
+      "n_rule_keys": 0
+    },
+    "initial_capital": 20000.0,
+    "win_rate": 0.15606936416184972,
+    "n_signals": 7769,
+    "skipped": {
+      "参考股数为0": 102,
+      "现金不足": 95,
+      "持仓已满": 5428,
+      "闸门暂停": 0
+    },
+    "skipped_total": 5625,
+    "n_trades": 519,
+    "total_fees": 5942.749722594343,
+    "profit_factor": 0.47067228730818295,
+    "avg_win_pct": 0.10556873745543258,
+    "n_signals_filled": 2937,
+    "end": 20261225,
+    "fee_to_pnl_ratio": 0.40983307651251066,
+    "zero_share": {
+      "n_signals": 102,
+      "ratio_of_signals": 0.01312910284463895,
+      "price_distribution": {
+        "n": 102,
+        "min": 15.89,
+        "p25": 27.04,
+        "median": 31.55,
+        "p75": 39.155,
+        "max": 108.66
+      },
+      "shadow_stats": {
+        "n": 102,
+        "win_rate": 0.11764705882352941,
+        "expectancy_r": -0.2797538955030736,
+        "profit_factor": 0.36628481808064217
+      },
+      "other_shadow_stats": {
+        "n": 2835,
+        "win_rate": 0.18342151675485008,
+        "expectancy_r": -0.10136715967141137,
+        "profit_factor": 0.7456992039913115
+      }
+    },
+    "exposure": 0.7312,
+    "avg_loss_pct": -0.03338041466016898,
+    "exit_reasons": {
+      "跌破MA10": 397,
+      "止损": 74,
+      "跌破MA5": 40,
+      "收盘破位": 6,
+      "强制平仓": 2
+    },
+    "final_equity": 5499.584920855122,
+    "expectancy_r": -0.19284610482612322,
+    "max_drawdown": 0.7441348438538835,
+    "annual_return": -0.22916244850178824,
+    "avg_hold_days": 3.8188824662813103,
+    "max_consec_losses": 29
+  },
+  "audit": {
+    "ok": true,
+    "keys": [
+      "checked_equity_days",
+      "checked_trades",
+      "ok",
+      "r6_dates",
+      "r6_sampled"
+    ]
+  },
+  "report_dir": "bt_20261226_111421"
+}

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -93,6 +95,23 @@ def test_zt_pullback_dip_below_fills_on_yizi_limit_down_day():
     assert res is not None
     assert res.entry_idx == 1 and res.entry_price == pytest.approx(9.20)  # 一字跌停价买入
     assert res.exit_idx == 2 and res.reason == ve.REASON_FORCE
+
+
+def test_momentum_pullback_uses_five_bar_low_window():
+    """§5 S4：回调深度与止损使用 ``L[t−4..t]``（5 根 K 线）。
+
+    只把 ``t−4`` 的最低价压到回踩低点，深度就变成 20% > 15%，应被判为回调过深；
+    如果错误地只取 ``L[t−3..t]``，这个样本仍会被判定为信号。
+    """
+    panel, _names = F.PANELS["momentum_pullback"][0]("positive")
+    t = int(F.PANELS["momentum_pullback"][1](panel))
+    strat = strategies.get_strategy("momentum_pullback")
+    assert strat.detect(panel, ve.FeatureStub(panel), 0, t) is not None
+    low = np.array(panel.low, dtype=np.float32, copy=True)
+    top = float(np.asarray(panel.high)[t - 9 : t + 1, 0].max())
+    low[t - 4, 0] = np.float32(top * 0.80)
+    deep = dataclasses.replace(panel, low=low)
+    assert strat.detect(deep, ve.FeatureStub(deep), 0, t) is None
 
 
 def test_strategy_entry_types_match_spec():

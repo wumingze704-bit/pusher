@@ -1,0 +1,112 @@
+# T20 交付说明：替代策略库与策略切换（STRATEGIES）
+
+> 依据 `docs/STRATEGIES.md` §9 的 X1–X12 执行；全部离线测试通过（本地 687 passed / 9 deselected；
+> 东京服务器测试副本 686 passed，Linux 环境）。X12 的验证在服务器测试副本 `/opt/vcp_strategies`
+> （代码 + `data/` 副本，不触碰生产目录）上运行。
+
+## 1. 交付内容（对应 §2.1 的文件结构）
+
+| 位置 | 内容 |
+| --- | --- |
+| `strategies/base.py` | `Strategy` 协议、`Setup`、`ExitSpec`、`OrderPlan`、`Reject`、A 股规则工具（整数分）、N1 滚动函数、共用下单辅助（`position_size` / `clamp_stop` / `check_plan` / `make_order_plan`） |
+| `strategies/indicators.py` | §4 共用指标（`zt/yz/touch/zb/ld/lb`、`ZT/LD/ZBR/LBH`、`ATRP/BIG60/ZT120/R20P`、`elastic`、MA / ATR / 成交额 / 均量），按 `min_listed` 缓存、按需计算 |
+| `strategies/vcp.py` | S1 VCP：从 `vcp_engine.py` 迁移的 `VcpPattern` / `zigzag` / `detect_vcp*` / `build_order` + `VcpStrategy`（行为逐位不变） |
+| `strategies/{fb_relay,zt_pullback,momentum_pullback,box_breakout,panic_rebound,breakout20}.py` | S2–S7 六个替代策略（参数为 §5 的预设初始值，未按回测结果调参） |
+| `strategies/__init__.py` | `REGISTRY`、`get_strategy`、`get_strategies`、`STRATEGY_PARAMS` 覆盖（只允许 `key_params`） |
+| `strategies/validation.py` | 策略验证（§6）：`SPLIT.json`、`STATUS.json`、`decide_status`、`validate_strategy/all`、`COMPARE.md`、`robustness_for`、每周策略体检 `strategy_health` |
+| `vcp_engine.py` | 只保留通用部分：`dip_below` 成交模型（§2.3）、`ExitSpec` 离场引擎（§2.4，含同日顺序）、多策略回测（§2.6，共用名额与资金、分策略统计）、按策略的闸门（`regime_exempt`、按策略影子交易健康度）、`scan` 分节、审计扩展；原函数名全部再导出 |
+| `config.py` | `ACTIVE_STRATEGIES`、`STRATEGY_PARAMS`、`SHADOW_ALL_STRATEGIES`（+ 校验）；`Paths.strategies_dir` |
+| `notifier.py` | 分节推送（每节 ≤ 5 只、合计 ≤ 15 只）、两种入场类型的条件单写法、止盈 / 时间止损显示、🟡 观察标注（不给参考股数）、已测试版本数、周报策略体检表 |
+| `main.py` | `backtest --strategy <名称>\|all`、`strategy-list`、`strategy-validate <名称>\|all [--start] [--end]`；`run_scan` 传入验证状态；`reconcile` 附带策略体检 |
+| `data_manager.py` | `annotate_next_day_ex` 支持多策略分节（每节用各自的闸门系数换算） |
+| `docs/DESIGN-SPEC.md` | 新增 §4.14「策略插件框架」；§6.1 CLI、§8 接口契约、§9 参数表更新 |
+| `docs/TASKS.md` | 新增 T20 |
+| `tests/` | `strategy_fixtures.py`（S2–S7 合成正/负样本）、`test_strategies_common.py`、`test_strategies_s2_s7.py`、`test_strategy_exit.py`、`test_strategy_validation.py`、`test_notifier_strategies.py` |
+
+## 2. 关键验收
+
+- **X1 VCP 迁移**：重构前后在同一组合成面板上的回测，`trades`（原 17 列）、`signals`（原 12 列）、`equity`、
+  `regime` 逐位相同（SHA256 一致）；T12–T14 原有测试全部通过。
+- **X2 离场引擎**：`dip_below` 成交、止盈 / 时间止损（含 `hold_while_limit_up`）/ 唐奇安 / 均线规格表驱动测试；
+  「同日同时触及止损与止盈 → 按止损」有测试；审计能发现伪造的止盈 / 时间止损离场。
+- **X3 共用指标**：截断不变性（R6）与未来数据投毒（R9）在 7 个策略上全部通过。
+- **X4–X9**：每个新策略 1 个合成正样本 + 3 个合成负样本；S2 有「首板 / 烂板 / 一字板」用例，S3 有「一字跌停当天低吸成交」用例，
+  S6 有闸门豁免与健康度规则照常生效的用例。
+- **X10**：`decide_status` 每条判定有用例；`SPLIT.json` 写入后不覆盖；多策略组合共用 3 个名额与同一份资金。
+- **X11**：分节推送、两种入场类型写法、止盈与时间止损、观察状态、多策略同时启用、合计 15 只上限、周报体检表。
+- **X12**：见 §3。
+
+## 3. X12 服务器验证结果（`strategy-validate all`，测试副本 `/opt/vcp_strategies`）
+
+- 区间 20211103–20261226（1,250 根 × 3,351 只）；样本外起点 20241205（`SPLIT.json`，首次写入后固定）。
+- 实际费率、滑点 0.5%；耗时 13 分 03 秒；峰值内存 734 MB（高于 480MB 指引，原因是 1,250×3,351 面板 + VCP 特征本身就是
+  ~400MB，验证还要多次回测；服务器 3.6GB 内存下运行正常）。
+- 结论：**✅ 通过 0、🟡 观察 0、❌ 未通过 7**（详见 `reports/strategies/COMPARE.md`）。
+
+| 策略 | 状态 | 样本外笔数 | 样本外期望 R | 样本外期望 R（费用×2） | 样本外 PF | 样本内期望 R | 随机分位 | 最大回撤 | 敏感性 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| vcp | ❌ 未通过 | 10 | -0.48 | -0.45 | 0.22 | -0.33 | 0 | 16.9% | 可能过拟合 |
+| fb_relay | ❌ 未通过 | 14 | -0.62 | -0.65 | 0.18 | -0.31 | - | 23.8% | 稳定 |
+| zt_pullback | ❌ 未通过 | 0 | 0.00 | 0.00 | 0.00 | -0.87 | 100 | 2.9% | 可能过拟合 |
+| momentum_pullback | ❌ 未通过 | 0 | 0.00 | 0.00 | 0.00 | -0.18 | 100 | 1.4% | 可能过拟合 |
+| box_breakout | ❌ 未通过 | 18 | -0.39 | -0.41 | 0.39 | -0.23 | 0 | 12.1% | 可能过拟合 |
+| panic_rebound | ❌ 未通过 | 6 | +0.33 | +0.29 | 1.48 | +0.48 | 100 | 4.3% | 可能过拟合 |
+| breakout20 | ❌ 未通过 | 0 | 0.00 | 0.00 | 0.00 | 0.00 | 100 | 0.0% | 稳定 |
+
+**结果解读（未做任何调参）**
+
+1. **VCP 与 T14 稳健性报告一致**：样本外期望 R −0.47、随机对照第 0 百分位、敏感性标记「可能过拟合」。
+   验证口径（实际费率 + 滑点 0.5%、固定样本外起点）与原 `robustness_live.md` 完全吻合，说明验证实现忠实。
+2. **新策略的预设参数信号量极大**（400 根面板上 `breakout20` 约 1.7 万个形态、`zt_pullback` 约 1,800 个），
+   影子交易的健康度规则（连续止损、影子回撤 ≥ 7R）因此几乎一直成立 → 闸门「暂停」，
+   `zt_pullback`、`momentum_pullback`、`breakout20` 的组合回测没有成交（样本外 0 笔），
+   `box_breakout`、`fb_relay` 只有少量成交且期望 R 为负。
+3. 按 STRATEGIES §0「禁止根据回测结果调参」，未修改任何预设参数，也未启用任何新策略：
+   **`config.ACTIVE_STRATEGIES` 保持 `("vcp",)`**，扫描 / 推送行为与之前一致（单 VCP 版式逐字不变）。
+
+## 4. 需要项目所有者决定的事项
+
+- 是否需要为高信号策略降低影子健康度规则的敏感度（例如按信号数量归一化的影子回撤阈值）——这属于参数/规则变更，
+  必须先书面确认，并会改变闸门语义。
+- S2 / S3 / S6 依赖时间止损，启用前需要 T19（持仓跟踪与离场提醒）先完成（STRATEGIES §7）。
+- 如需切换策略：`python main.py strategy-list` 查看状态 → `python main.py strategy-validate <名称>` → 修改
+  `config.ACTIVE_STRATEGIES` → 同步服务器。
+
+## 5. 复现命令
+
+```bash
+# 本地 / 服务器测试副本
+python -m pytest -q
+python main.py strategy-list
+python main.py strategy-validate all                 # 约 13 分钟，产出 reports/strategies/*
+python main.py backtest --start 20211103 --end 20261226 --strategy box_breakout
+python main.py backtest --start 20211103 --end 20261226 --strategy vcp,box_breakout
+```
+
+## 6. 第三轮复核（2026-12-26）
+
+按项目所有者要求把 `docs/` 全部读一遍、核对实现是否完整，并修掉不通过的地方；随后对全部策略各跑一次回测
+（结果见 **`docs/STRATEGY-BACKTEST.md`**）。
+
+修复的 6 处缺陷：
+
+| # | 位置 | 问题 | 修复与回归用例 |
+| --- | --- | --- | --- |
+| 1 | `vcp_engine._entry_fill` / `_audit_trade` | `dip_below` 成交价 `min(触发价 × 1.002, 限价)` 可能高于当天最高价 → 审计按 §4.11 判失败，`zt_pullback` 的 `backtest` 直接抛 `AuditError`（2546 入场价 9.04806 超出当天最高价） | 成交价同时夹在当天最高价以内，审计侧独立实现同步；`test_dip_below_fill_never_above_day_high_and_passes_audit` |
+| 2 | `strategies/momentum_pullback.py` | 回调深度与止损用 `L[t−3..t]`，STRATEGIES §5 S4 规定 `L[t−4..t]` | 改回 5 根；`test_momentum_pullback_uses_five_bar_low_window` |
+| 3 | `strategies/validation.py`、`main.py` | `STATUS.json` / `summary.json` / `audit.json` / `robustness.json` 出现裸 `NaN` / `Infinity`（0 笔交易、PF 无穷）→ 不是合法 JSON | 写入前统一清洗为 `null`（`sv.sanitize_json`）；`test_save_status_writes_valid_json_when_metrics_contain_nan`、`test_backtest_report_json_is_strict_when_summary_has_nan` |
+| 4 | `strategies/indicators.py` | `market_counts()` 的 `return` 之后有不可达代码 | 删除 |
+| 5 | `strategies/fb_relay.py` | 模块 docstring 的触发涨幅写成 1.03（规则与实现是 1.02） | 改正 |
+| 6 | `strategies/__init__.py` | DESIGN-SPEC §8 把 `Setup / ExitSpec / Reject` 列在 `strategies/` 下，包未导出 | 补充导出与 `__all__` |
+
+同步把「成交价不超过当天最高价」补进 DESIGN-SPEC §4.10 / §4.14 与 STRATEGIES §2.3 的成交模型表；
+策略规则、参数与闸门语义**未做任何修改**。
+
+复核结果：
+
+- 离线测试 **693 passed**（+4 个回归用例）。
+- 用本地真实库（`daily.parquet` 3,962,252 行、20211102–20261224）重跑 `strategy-validate`：7 个策略仍为 ❌ 未通过（版本 1），
+  `COMPARE.md` / `STATUS.json` / `<名称>_validation.md` 已按修复后的代码刷新，`STATUS.json` 不再含 `NaN`。
+- 15 次全区间回测（7 策略 × 闸门开/关 + `--strategy all`）全部通过 `audit_trades`；VCP 仍是 33 笔 / 期望 R −0.35 / 最大回撤 17.4%，
+  与 `reports/robustness_live.md` 的基线（33 笔 / −0.36 / 17.5%）一致，说明修复没有改变既有策略的行为。
+- 结论未变：**✅ 0 / 🟡 0 / ❌ 7**，`config.ACTIVE_STRATEGIES` 保持 `("vcp",)`；没有按回测结果调整任何参数。

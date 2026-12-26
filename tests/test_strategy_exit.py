@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
+import pandas as pd
 import pytest
 
 import config
@@ -72,6 +75,36 @@ def test_dip_below_capped_by_buy_limit():
     limit = 9.5035  # 略高于 9.50 × 1.002 = 9.519？ 取 min(触发价×1.002, 限价)
     res = ve.simulate_exit(panel, 0, 0, view(9.50, limit, 8.90, entry_type=ENTRY_DIP_BELOW), BP, SP)
     assert res is not None and res.entry_price == pytest.approx(min(9.50 * 1.002, limit))
+
+
+def test_dip_below_fill_never_above_day_high_and_passes_audit():
+    """回调低吸的成交价也不得超过当天最高价（与突破买入一致），否则审计会判定成交价越界。
+
+    开盘 9.41 > 触发价 9.40、最高价只有 9.41 < 9.40 × 1.002：成交价必须夹在最高价 9.41 以内。
+    """
+    panel = bars([
+        (10.00, 10.10, 9.95, 10.00),
+        (9.41, 9.41, 9.30, 9.35),
+        (9.35, 9.45, 9.30, 9.40),
+        (9.40, 9.50, 9.35, 9.45),
+    ])
+    res = ve.simulate_exit(panel, 0, 0, view(9.40, 9.45, 9.15, entry_type=ENTRY_DIP_BELOW), BP, SP)
+    assert res is not None
+    assert res.entry_price == pytest.approx(9.41)
+    dates = np.asarray(panel.dates)
+    signals = pd.DataFrame([
+        {
+            "code": 600000, "date": int(dates[0]), "trigger": 9.40, "buy_limit": 9.45, "stop": 9.15,
+            "entry_type": ENTRY_DIP_BELOW, "take_profit": 0.0, "exit": None, "strategy": "test",
+        }
+    ])
+    row = SimpleNamespace(
+        code=600000, signal_date=int(dates[0]), entry_date=int(dates[res.entry_idx]),
+        exit_date=int(dates[res.exit_idx]), entry_price=float(res.entry_price),
+        exit_price=float(res.exit_price), shares=100, stop=9.15, buy_limit=9.45,
+        reason=res.reason, strategy="test",
+    )
+    ve._audit_trade(row, panel, dates, signals, {600000: 0}, BP)  # 不抛 AuditError
 
 
 def test_check_plan_dip_below_only_needs_stop_below_trigger():

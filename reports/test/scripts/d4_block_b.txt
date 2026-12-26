@@ -1,0 +1,125 @@
+
+
+def _bs_ready_codes(day: int, n: int) -> list[int]:
+    """就绪检查的抽样代码（随机种子 = 当天，可复现）。"""
+    pool = np.asarray(_active_codes(_load_meta(), int(day), int(day)), dtype=np.int64)
+    if pool.size == 0:
+        return []
+    rng = np.random.default_rng(int(day))
+    picked = rng.choice(pool, size=min(int(n), pool.size), replace=False)
+    return sorted(int(c) for c in picked)
+
+
+def _bs_ready_ratio(codes: list[int], day: int) -> float:
+    """抽样请求 ``day`` 的日线（不过滤停牌行），返回有返回数据的代码比例。"""
+    if not codes:
+        return 0.0
+    ready = 0
+    with bs_session():
+        for code in codes:
+            try:
+                raw = _fetch_raw_bars(int(code), int(day), int(day))
+            except DataSourceError:
+                continue
+            if len(raw) > 0:
+                ready += 1
+    return float(ready) / float(len(codes))
+
+
+def bs_wait_ready(day: int) -> bool:
+    """BaoStock 就绪检查（D§10）：抽 ``BS_READY_SAMPLE`` 只请求当天日线。
+
+    就绪比例 < ``BS_READY_MIN`` 时等 ``BS_READY_RETRY_MIN`` 分钟再查；到北京时间
+    ``BS_READY_DEADLINE`` 仍未就绪则返回 False，由调用方推送告警。
+    """
+    codes = _bs_ready_codes(int(day), int(config.BS_READY_SAMPLE))
+    if not codes:
+        logger.warning("BaoStock 就绪检查：没有可抽样的主板代码")
+        return False
+    started = time.perf_counter()
+    while True:
+        ratio = _bs_ready_ratio(codes, int(day))
+        if ratio >= float(config.BS_READY_MIN):
+            logger.info(
+                "BaoStock %d 数据已就绪：抽样 %d 只，就绪 %.0f%%，耗时 %.1f 秒",
+                day, len(codes), ratio * 100.0, time.perf_counter() - started,
+            )
+            return True
+        if _now_hhmm() >= str(config.BS_READY_DEADLINE):
+            logger.error(
+                "BaoStock %d 数据到 %s 仍未就绪（抽样就绪 %.0f%%），放弃",
+                day, config.BS_READY_DEADLINE, ratio * 100.0,
+            )
+            return False
+        logger.warning(
+            "BaoStock %d 数据未就绪（抽样就绪 %.0f%%），%d 分钟后再查",
+            day, ratio * 100.0, int(config.BS_READY_RETRY_MIN),
+        )
+        _sleep(float(int(config.BS_READY_RETRY_MIN)) * 60.0)
+
+
+def _notify_bs_estimate(minutes: float) -> None:
+    """估算耗时超过 ``BS_PUSH_MINUTES`` 时，拉取开始前推送预计完成时间（D§10）。"""
+    try:
+        import notifier as nt
+
+        nt.send_report("BaoStock 拉取开始", f"## BaoStock 全市场拉取\n\n预计约 {minutes:.0f} 分钟后完成（估算）。\n")
+    except Exception as exc:  # noqa: BLE001 - 推送失败不影响拉取
+        logger.warning("推送 BaoStock 预计完成时间失败：%s", _short_error(exc))
+
+
+def _bs_snapshot_rows(day: int, warnings: list[str]) -> pd.DataFrame:
+    """BaoStock 兜底（D§8）：先做就绪检查与耗时估算，再逐只拉取当天日线（D0 修复后的路径）。"""
+    if not bs_wait_ready(int(day)):
+        raise DataSourceError(f"BaoStock 的 {day} 数据到 {config.BS_READY_DEADLINE} 仍未就绪")
+    codes = _active_codes(_load_meta(), int(day), int(day))
+    minutes = estimate_bs_minutes(len(codes))
+    logger.info(
+        "BaoStock 全市场拉取：%d 只，预计约 %.1f 分钟（BS_SEC_PER_CODE=%.3f）",
+        len(codes), minutes, float(config.BS_SEC_PER_CODE),
+    )
+    if minutes > float(config.BS_PUSH_MINUTES):
+        _notify_bs_estimate(minutes)
+    return _today_rows(int(day), "bs", warnings)
+
+
+def fetch_snapshot(
+    today: int, warnings: list[str] | None = None, last: pd.DataFrame | None = None
+) -> tuple[pd.DataFrame, str]:
+    """按 ``config.SNAPSHOT_SOURCES`` 的顺序尝试获取全市场快照（D§8）。
+
+    某个源请求失败或没有通过 ``validate_snapshot`` 时记录原因并尝试下一个；全部失败时抛出
+    ``DataSourceError``。返回 ``(清洗后的快照, 实际使用的数据源名)``；校验警告追加到 ``warnings``。
+    """
+    notes: list[str] = [] if warnings is None else warnings
+    last_rows_df = last
+    reasons: list[str] = []
+    for name in config.SNAPSHOT_SOURCES:
+        local: list[str] = []
+        try:
+            if name == "bs":
+                frame = _bs_snapshot_rows(int(today), local)
+            else:
+                adapter = _SNAPSHOT_ADAPTERS.get(name)
+                if adapter is None:
+                    raise DataSourceError(f"没有 {name} 的快照适配器")
+                frame = adapter(int(today))
+                if last_rows_df is None:
+                    last_rows_df = last_rows(before=int(today))
+                local.extend(validate_snapshot(frame, last_rows_df))
+        except Exception as exc:  # noqa: BLE001 - 任何失败都换下一个源
+            reasons.append(f"{name}：{_short_error(exc)}")
+            logger.warning("快照数据源 %s 不可用，尝试下一个：%s", name, _short_error(exc))
+            continue
+        notes.extend(local)
+        if name != "bs":
+            notes.append(f"数据源：{name}")
+        logger.info("快照数据源链：使用 %s（%d 只）", name, len(frame))
+        return frame, name
+    raise DataSourceError("所有快照数据源都失败：" + "；".join(reasons))
+
+
+_SNAPSHOT_ADAPTERS: dict = {}
+
+
+_SNAPSHOT_ADAPTERS.update({"em": fetch_snapshot_em, "tx": fetch_snapshot_tx})

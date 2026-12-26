@@ -1,0 +1,18 @@
+{
+  "ok": true,
+  "max_rel_err": 4.986754415642494e-07,
+  "threshold": 0.002,
+  "codes": [
+    {
+      "code": 1,
+      "rows": 1250,
+      "max_rel_err": 5e-07
+    },
+    {
+      "code": 2,
+      "rows": 1250,
+      "max_rel_err": 4.6e-07
+    }
+  ],
+  "seconds": 102.5
+}

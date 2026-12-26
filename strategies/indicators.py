@@ -222,9 +222,6 @@ class Shared:
         zbr[mask] = zb_count[mask] / denom[mask]
         return {"ZT": zt_count, "LD": ld_count, "ZBR": zbr, "LBH": lbh}
 
-        return self._field("lim", np.uint8)
-
-
     # ---- 均线、ATR、成交额 ------------------------------------------------
 
     def ma(self, n: int) -> np.ndarray:

@@ -1,0 +1,58 @@
+{
+ "started": "2026-12-25 21:22:54",
+ "day": 20261225,
+ "sample": 50,
+ "sources": {
+  "tx": {
+   "source": "tx",
+   "day": 20261225,
+   "ok": true,
+   "rows": 3186,
+   "main_board_rows": 3186,
+   "requests": 54,
+   "n_failures": 0,
+   "failures": [],
+   "stale_rows": 0,
+   "seconds": 61.79,
+   "attempts": [
+    {
+     "source": "tx",
+     "day": 20261225,
+     "ok": true,
+     "rows": 3186,
+     "main_board_rows": 3186,
+     "requests": 54,
+     "n_failures": 0,
+     "failures": [],
+     "stale_rows": 0,
+     "seconds": 61.79
+    }
+   ],
+   "retried": false,
+   "compare": {
+    "n": 50,
+    "ohlc_equal_ratio": 1.0,
+    "volume_diff_median": 5.5,
+    "volume_diff_max": 48.0,
+    "amount_rel_err_median": 2.3e-05,
+    "amount_rel_err_max": 0.001207
+   }
+  }
+ },
+ "tests": [
+  "tx",
+  "compare"
+ ],
+ "compare": {
+  "sources": {
+   "tx": {
+    "n": 50,
+    "ohlc_equal_ratio": 1.0,
+    "volume_diff_median": 5.5,
+    "volume_diff_max": 48.0,
+    "amount_rel_err_median": 2.3e-05,
+    "amount_rel_err_max": 0.001207
+   }
+  }
+ }
+}

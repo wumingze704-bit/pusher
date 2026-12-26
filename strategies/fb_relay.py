@@ -1,7 +1,7 @@
 """S2 首板次日接力 `fb_relay` —— STRATEGIES §5 S2。
 
 思路：放量突破的第一个涨停板，次日如果继续走强（涨幅超过 2%），说明资金愿意接力。
-不在涨停价排队，而是在次日盘中确认强度后买入。入场 ``break_above``（t 日收盘价 × 1.03），
+不在涨停价排队，而是在次日盘中确认强度后买入。入场 ``break_above``（t 日收盘价 × 1.02），
 离场 ``take_profit_pct=0.08``、``time_stop_days=2``、``hold_while_limit_up=True``。
 """
 

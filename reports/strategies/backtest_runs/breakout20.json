@@ -1,0 +1,100 @@
+{
+  "strategy": "breakout20",
+  "regime_on": true,
+  "start": 20211103,
+  "end": 20261227,
+  "exit_code": 0,
+  "seconds": 51.4,
+  "summary": {
+    "max_drawdown": 0.0,
+    "avg_win_pct": 0.0,
+    "win_rate": 0.0,
+    "signal_stats": {
+      "n": 47458,
+      "win_rate": 0.1827721353617936,
+      "expectancy_r": -0.2016215240051429,
+      "profit_factor": 0.7149373837093062
+    },
+    "fee_to_pnl_ratio": NaN,
+    "final_equity": 20000.0,
+    "payoff_ratio": 0.0,
+    "n_days": 1250,
+    "start": 20211103,
+    "exposure": 0.0,
+    "end": 20261225,
+    "profit_factor": 0.0,
+    "n_signals": 117215,
+    "avg_loss_pct": 0.0,
+    "total_return": 0.0,
+    "skipped_total": 117101,
+    "annual_return": 0.0,
+    "n_trades": 0,
+    "expectancy_r": 0.0,
+    "total_fees": 0.0,
+    "zero_share": {
+      "n_signals": 0,
+      "ratio_of_signals": 0.0,
+      "price_distribution": {
+        "n": 0,
+        "min": NaN,
+        "p25": NaN,
+        "median": NaN,
+        "p75": NaN,
+        "max": NaN
+      },
+      "shadow_stats": {
+        "n": 0,
+        "win_rate": 0.0,
+        "expectancy_r": 0.0,
+        "profit_factor": 0.0
+      },
+      "other_shadow_stats": {
+        "n": 47458,
+        "win_rate": 0.1827721353617936,
+        "expectancy_r": -0.2016215240051429,
+        "profit_factor": 0.7149373837093062
+      }
+    },
+    "initial_capital": 20000.0,
+    "avg_hold_days": 0.0,
+    "max_consec_losses": 0,
+    "regime": {
+      "days": {
+        "正常": 72,
+        "减半": 28,
+        "暂停": 1150
+      },
+      "rules": {
+        "连续止损": 1008,
+        "影子回撤": 1007,
+        "突破失败率": 1007,
+        "宽度偏弱": 685,
+        "趋势破坏": 424,
+        "宽度极弱": 369,
+        "波动放大": 158,
+        "恐慌": 152
+      },
+      "n_rule_keys": 2359
+    },
+    "total_pnl": 0.0,
+    "exit_reasons": {},
+    "n_signals_filled": 47458,
+    "skipped": {
+      "参考股数为0": 0,
+      "现金不足": 0,
+      "持仓已满": 0,
+      "闸门暂停": 117101
+    }
+  },
+  "audit": {
+    "ok": true,
+    "keys": [
+      "checked_equity_days",
+      "checked_trades",
+      "ok",
+      "r6_dates",
+      "r6_sampled"
+    ]
+  },
+  "report_dir": "bt_20261226_111711"
+}

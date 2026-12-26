@@ -917,11 +917,12 @@ def _entry_fill(panel, j: int, t_signal: int, plan, bp: BacktestParams) -> tuple
     low_q = float(panel.low[d, j]) / g_t
     trig, buy_limit = float(plan.trigger), float(plan.buy_limit)
     if str(getattr(plan, "entry_type", ENTRY_BREAK_ABOVE)) == ENTRY_DIP_BELOW:
-        # 回调低吸：开盘价 ≤ 触发价 → 按开盘价成交；否则最低价 ≤ 触发价 → 按触发价加滑点成交
+        # 回调低吸：开盘价 ≤ 触发价 → 按开盘价成交；否则最低价 ≤ 触发价 → 按触发价加滑点成交。
+        # 与突破买入一致，成交价不得超过当天最高价（最高价恰好等于触发价时只能按最高价成交）。
         if open_q <= trig:
             return open_q, d
         if low_q <= trig:
-            return min(trig * (1.0 + float(bp.FILL_SLIPPAGE)), buy_limit), d
+            return min(trig * (1.0 + float(bp.FILL_SLIPPAGE)), buy_limit, high_q), d
         return None  # 未触发，信号作废
     if high_q < trig:
         return None  # 最高价 < 触发价：未触发，信号作废
@@ -2379,12 +2380,13 @@ def _audit_trade(row, panel, dates, signals: pd.DataFrame, code_to_j: dict[int, 
         raise AuditError(f"{code} 的入场成交价 {entry_price} 超出当天最高价 / 最低价")
     if entry_type == ENTRY_DIP_BELOW:
         # §2.3 回调低吸：开盘价 ≤ 触发价 → 按开盘价成交；否则最低价 ≤ 触发价 → 触发价加滑点
+        # （成交价不得超过当天最高价，与突破买入的成交模型一致）
         if low_in > trigger + 0.005 + 1e-9:
             raise AuditError(f"{code} 的入场日最低价未达到触发价（回调低吸）")
         if open_in <= trigger:
             expected_entry = open_in
         else:
-            expected_entry = min(trigger * (1.0 + float(bp.FILL_SLIPPAGE)), buy_limit)
+            expected_entry = min(trigger * (1.0 + float(bp.FILL_SLIPPAGE)), buy_limit, high_in)
     else:
         if high_in < trigger - 0.005 - 1e-9:
             raise AuditError(f"{code} 的入场日最高价未达到触发价")

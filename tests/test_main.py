@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -323,6 +324,24 @@ def test_backtest_robust_writes_all_report_files(backtest_env):
     audit = json.loads((out_dir / "audit.json").read_text(encoding="utf-8"))
     assert audit["ok"] is True
     assert "回测稳健性检验" in (out_dir / "robustness.md").read_text(encoding="utf-8")
+
+
+def test_backtest_report_json_is_strict_when_summary_has_nan(paths):
+    """报告里的 NaN / inf 写成 ``null``：0 笔交易时 ``fee_to_pnl_ratio``、Profit Factor 可能是 NaN / inf。"""
+    res = SimpleNamespace(
+        summary={"n_trades": 0, "fee_to_pnl_ratio": float("nan"), "profit_factor": float("inf")},
+        audit={"ok": True, "note": float("-inf")},
+        trades=pd.DataFrame(), equity=pd.DataFrame(), signals=pd.DataFrame(),
+        shadow=pd.DataFrame(), regime=pd.DataFrame(), robustness=None,
+    )
+    out = main._write_backtest_report(res)
+    summary_text = (out / "summary.json").read_text(encoding="utf-8")
+    audit_text = (out / "audit.json").read_text(encoding="utf-8")
+    for text in (summary_text, audit_text):
+        assert "NaN" not in text and "Infinity" not in text
+    payload = json.loads(summary_text)
+    assert payload["fee_to_pnl_ratio"] is None and payload["n_trades"] == 0
+    assert json.loads(audit_text)["note"] is None
 
 
 def test_backtest_refuses_when_memory_estimate_exceeds_limit(paths, monkeypatch, capsys):

@@ -1,0 +1,278 @@
+{
+ "started": "2026-12-25 20:56:49",
+ "day": 20261225,
+ "sample": 50,
+ "sources": {
+  "em": {
+   "source": "em",
+   "day": 20261225,
+   "ok": false,
+   "error": "Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。",
+   "seconds": 1.78,
+   "direct": {
+    "status": 200,
+    "head": "{\"rc\":0,\"rt\":6,\"svr\":177542531,\"lt\":2,\"full\":1,\"dlmkts\":\"8,10,128\",\"dsc\":\"0\",\"data\":{\"total\":5939,\"diff\":[{\"f1\":2,\"f2\":8.98,\"f3\":-2.71,\"f4\":-0.25,\"f5\":3470,\"f6\":3150795.59,\"f7\":3.25,\"f8\":0.71,\"f9\":63."
+   },
+   "attempts": [
+    {
+     "source": "em",
+     "day": 20261225,
+     "ok": false,
+     "error": "Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。",
+     "seconds": 2.76,
+     "direct": {
+      "status": 200,
+      "head": "{\"rc\":0,\"rt\":6,\"svr\":177542529,\"lt\":2,\"full\":1,\"dlmkts\":\"8,10,128\",\"dsc\":\"0\",\"data\":{\"total\":5939,\"diff\":[{\"f1\":2,\"f2\":8.98,\"f3\":-2.71,\"f4\":-0.25,\"f5\":3470,\"f6\":3150795.59,\"f7\":3.25,\"f8\":0.71,\"f9\":63."
+     }
+    },
+    {
+     "source": "em",
+     "day": 20261225,
+     "ok": false,
+     "error": "Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。",
+     "seconds": 1.78,
+     "direct": {
+      "status": 200,
+      "head": "{\"rc\":0,\"rt\":6,\"svr\":177542531,\"lt\":2,\"full\":1,\"dlmkts\":\"8,10,128\",\"dsc\":\"0\",\"data\":{\"total\":5939,\"diff\":[{\"f1\":2,\"f2\":8.98,\"f3\":-2.71,\"f4\":-0.25,\"f5\":3470,\"f6\":3150795.59,\"f7\":3.25,\"f8\":0.71,\"f9\":63."
+     }
+    }
+   ],
+   "retried": true
+  },
+  "tx": {
+   "source": "tx",
+   "day": 20261225,
+   "ok": true,
+   "rows": 3186,
+   "main_board_rows": 3186,
+   "requests": 54,
+   "n_failures": 0,
+   "failures": [],
+   "stale_rows": 0,
+   "seconds": 61.79,
+   "attempts": [
+    {
+     "source": "tx",
+     "day": 20261225,
+     "ok": true,
+     "rows": 3186,
+     "main_board_rows": 3186,
+     "requests": 54,
+     "n_failures": 0,
+     "failures": [],
+     "stale_rows": 0,
+     "seconds": 61.79
+    }
+   ],
+   "retried": false,
+   "compare": {
+    "n": 50,
+    "ohlc_equal_ratio": 1.0,
+    "volume_diff_median": 5.5,
+    "volume_diff_max": 48.0,
+    "amount_rel_err_median": 2.3e-05,
+    "amount_rel_err_max": 0.001207
+   }
+  },
+  "sina": {
+   "source": "sina",
+   "day": 20261225,
+   "ok": false,
+   "rows": 0,
+   "main_board_rows": 0,
+   "requests": 16,
+   "n_failures": 16,
+   "failures": [
+    "HTTP 403",
+    "HTTP 403",
+    "HTTP 403",
+    "HTTP 403",
+    "HTTP 403"
+   ],
+   "stale_rows": 0,
+   "seconds": 146.52,
+   "error": "HTTP 403；HTTP 403",
+   "attempts": [
+    {
+     "source": "sina",
+     "day": 20261225,
+     "ok": false,
+     "rows": 0,
+     "main_board_rows": 0,
+     "requests": 16,
+     "n_failures": 16,
+     "failures": [
+      "HTTP 403",
+      "HTTP 403",
+      "HTTP 403",
+      "HTTP 403",
+      "HTTP 403"
+     ],
+     "stale_rows": 0,
+     "seconds": 141.65,
+     "error": "HTTP 403；HTTP 403"
+    },
+    {
+     "source": "sina",
+     "day": 20261225,
+     "ok": false,
+     "rows": 0,
+     "main_board_rows": 0,
+     "requests": 16,
+     "n_failures": 16,
+     "failures": [
+      "HTTP 403",
+      "HTTP 403",
+      "HTTP 403",
+      "HTTP 403",
+      "HTTP 403"
+     ],
+     "stale_rows": 0,
+     "seconds": 146.52,
+     "error": "HTTP 403；HTTP 403"
+    }
+   ],
+   "retried": true
+  }
+ },
+ "tests": [
+  "em",
+  "tx",
+  "sina",
+  "compare",
+  "bs_day",
+  "bs_parallel"
+ ],
+ "compare": {
+  "sources": {
+   "tx": {
+    "n": 50,
+    "ohlc_equal_ratio": 1.0,
+    "volume_diff_median": 5.5,
+    "volume_diff_max": 48.0,
+    "amount_rel_err_median": 2.3e-05,
+    "amount_rel_err_max": 0.001207
+   }
+  }
+ },
+ "bs_day": {
+  "day": 20261225,
+  "codes": 50,
+  "single": {
+   "n": 50,
+   "median": 0.6109,
+   "p90": 0.9172,
+   "max": 32.6691
+  },
+  "ten_day": {
+   "n": 50,
+   "median": 0.0847,
+   "p90": 0.4369,
+   "max": 0.9382
+  },
+  "single_rows": 50,
+  "ten_day_rows": 500,
+  "n_failures": 0,
+  "failures": [],
+  "relogins": 1,
+  "requests": 101,
+  "seconds": 75.48,
+  "extrapolate_day": {
+   "per_code_s": 0.6609,
+   "n_codes": 3300,
+   "seconds": 2181.0,
+   "minutes": 36.3
+  },
+  "extrapolate_reconcile": {
+   "per_code_s": 0.1347,
+   "n_codes": 3300,
+   "seconds": 444.5,
+   "minutes": 7.4
+  }
+ },
+ "bs_parallel": {
+  "day": 20261225,
+  "codes": 60,
+  "single": {
+   "workers": 1,
+   "codes": 60,
+   "rows": 60,
+   "n_failures": 0,
+   "relogins": 0,
+   "seconds": 9.25,
+   "median_ms": 82.9
+  },
+  "by_workers": {
+   "2": {
+    "workers": 2,
+    "seconds": 7.29,
+    "n_failures": 0,
+    "rows": 60,
+    "relogins": 0,
+    "children": [
+     {
+      "index": 1,
+      "codes": 30,
+      "rows": 30,
+      "failures": [],
+      "n_failures": 0,
+      "relogins": 0,
+      "seconds": 4.85
+     },
+     {
+      "index": 0,
+      "codes": 30,
+      "rows": 30,
+      "failures": [],
+      "n_failures": 0,
+      "relogins": 0,
+      "seconds": 6.26
+     }
+    ],
+    "speedup": 1.27
+   },
+   "3": {
+    "workers": 3,
+    "seconds": 7.91,
+    "n_failures": 0,
+    "rows": 60,
+    "relogins": 2,
+    "children": [
+     {
+      "index": 0,
+      "codes": 20,
+      "rows": 20,
+      "failures": [],
+      "n_failures": 0,
+      "relogins": 0,
+      "seconds": 3.65
+     },
+     {
+      "index": 1,
+      "codes": 20,
+      "rows": 20,
+      "failures": [],
+      "n_failures": 0,
+      "relogins": 1,
+      "seconds": 5.66
+     },
+     {
+      "index": 2,
+      "codes": 20,
+      "rows": 20,
+      "failures": [],
+      "n_failures": 0,
+      "relogins": 1,
+      "seconds": 6.86
+     }
+    ],
+    "speedup": 1.17
+   }
+  }
+ },
+ "merged_from": [
+  "probe_20261225_211646.json",
+  "probe_20261225_212404.json"
+ ],
+ "merge_note": "tx 与 compare:tx 取自第二次运行（修复 000681 等深市代码被误当成 sh 指数的问题之后）；em / sina / bs_day / bs_parallel 取自第一次运行（同一交易日、同一脚本、相隔约 20 分钟）。"
+}

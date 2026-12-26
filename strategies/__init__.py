@@ -15,7 +15,7 @@ from typing import Any, Iterable
 
 import config
 from strategies import base
-from strategies.base import Strategy
+from strategies.base import ExitSpec, Reject, Setup, Strategy
 from strategies import box_breakout, breakout20, fb_relay, momentum_pullback, panic_rebound, vcp, zt_pullback
 
 # 注册顺序（也是「同时启用多个策略」时的默认顺序参考）
@@ -114,6 +114,9 @@ def _require_name(name: str) -> None:
 __all__ = [
     "REGISTRY",
     "STRATEGY_NAMES",
+    "ExitSpec",
+    "Reject",
+    "Setup",
     "Strategy",
     "allowed_params",
     "base",
