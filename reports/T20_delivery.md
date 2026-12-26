@@ -135,3 +135,22 @@ python main.py backtest --start 20211103 --end 20261226 --strategy vcp,box_break
 - 高信号策略不再被闸门"压死"；`panic_rebound` 之前的正期望被证明是小样本假象。
 - 验证的样本外笔数明显增加（VCP 10 → 23、`momentum_pullback` 0 → 47），但 7 个策略的样本内 / 样本外期望 R 仍全为负 → 仍 ✅0 / 🟡0 / ❌7。
 - 离线测试 **716 passed**；15 次全区间回测 + 7 次 `strategy-validate` + VCP `--robust` 全部重跑，结果写入 `docs/STRATEGY-BACKTEST.md`、`reports/robustness_live.md`、`reports/strategies/`。
+
+## 8. §6.3 调参（2026-12-26 晚，项目所有者要求）
+
+只按 STRATEGIES §6.3 做：只调 `key_params`、每次一个、只看样本内（`[20211102, 20241205)`）、选定值必须处在稳定区间
+（±20% 邻档的样本内期望 R 也 > 0）、每策略最多 5 个版本。
+
+- 样本内扫描：±20%（`strategy-validate` 敏感性表）、每策略最佳方向再走 2 档、全部 `key_params` ±40%
+  （脚本 `reports/_is_scan.py` / `_is_scan2.py` / `_is_stability.py` / `_is_stability2.py` / `_is_stability3.py`，
+  结果 `reports/strategies/is_tuning_*.json`）。
+- 唯一满足"样本内为正 + 稳定区间"的策略是 `panic_rebound`：
+  - 版本 2：`DROP_MAX` −0.15 → **−0.10**（样本内 −0.21 → +0.010；邻档 −0.08 = +0.015、−0.12 = +0.010）
+  - 版本 3：`TIME_STOP` 5 → **6**（+0.010 → +0.121；邻档 5 = +0.010、7 = +0.121）
+  - `TAKE_PROFIT=0.12`（+0.122）下邻 0.096 = −0.015 → 不稳定，未采纳。
+- 其余 6 个策略在上述范围内**没有**样本内为正的单参数取值（最近的是 `fb_relay.BAD_BOARD↓` −0.002、
+  `zt_pullback.VOL_RATIO_MAX=0.288` +0.105 但上邻 0.3456 = −0.152 不稳定、`breakout20.ATR_MULT=1.2` 只有 4 笔）→ 不调整。
+- 写入 `config.STRATEGY_PARAMS = {"panic_rebound": {"DROP_MAX": -0.10, "TIME_STOP": 6}}`；
+  `strategy-validate panic_rebound` → **版本 3，样本内 +0.12、样本外 30 笔 −0.24（费用翻倍 −0.41、PF 0.67、
+  随机分位第 0、敏感性「可能过拟合」）→ 仍 ❌**。全区间回测：闸门开 49 笔 / −0.05、关闸 76 笔 / +0.08。
+- 结论：7 个策略仍 **✅0 / 🟡0 / ❌7**，`ACTIVE_STRATEGIES` 仍 `("vcp",)`；`panic_rebound` 已用 3 个版本（剩 2 个，建议不再调）。

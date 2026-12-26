@@ -181,34 +181,34 @@
   "panic_rebound": {
     "status": "未通过",
     "validated_at": 20261226,
-    "versions_tested": 1,
+    "versions_tested": 3,
     "params": {
-      "DROP_MAX": -0.15,
+      "DROP_MAX": -0.1,
       "RS_PRE_MIN": 70.0,
       "TAKE_PROFIT": 0.1,
-      "TIME_STOP": 5
+      "TIME_STOP": 6
     },
     "oos_start": 20241205,
     "oos": {
-      "n_trades": 29,
-      "win_rate": 0.27586206896551724,
-      "expectancy_r": -0.25213175801685955,
-      "profit_factor": 0.6205408277996923,
-      "expectancy_r_fee2": -0.3834996923800864,
-      "max_drawdown": 0.10204557546267179
+      "n_trades": 30,
+      "win_rate": 0.3,
+      "expectancy_r": -0.24093920132270563,
+      "profit_factor": 0.6654994422732872,
+      "expectancy_r_fee2": -0.4051139412201196,
+      "max_drawdown": 0.09431202017942675
     },
     "metrics": {
-      "is_n": 15,
-      "is_expectancy": -0.20666700221719977,
-      "is_profit_factor": 0.9587086387127266,
-      "oos_n": 29,
-      "oos_expectancy": -0.25213175801685955,
-      "oos_profit_factor": 0.6205408277996923,
-      "oos_pf": 0.6205408277996923,
-      "oos_expectancy_fee2": -0.3834996923800864,
-      "oos_profit_factor_fee2": 0.4989045040247678,
-      "max_drawdown": 0.10204557546267179,
-      "total_return": -0.08553132855120016,
+      "is_n": 19,
+      "is_expectancy": 0.12088647366456425,
+      "is_profit_factor": 1.4980492265106113,
+      "oos_n": 30,
+      "oos_expectancy": -0.24093920132270563,
+      "oos_profit_factor": 0.6654994422732872,
+      "oos_pf": 0.6654994422732872,
+      "oos_expectancy_fee2": -0.4051139412201196,
+      "oos_profit_factor_fee2": 0.49161107739246884,
+      "max_drawdown": 0.09431202017942675,
+      "total_return": -0.02686056575148099,
       "random_pct": 0.0,
       "sensitivity_flag": true
     }

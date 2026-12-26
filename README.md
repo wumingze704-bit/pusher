@@ -123,7 +123,9 @@ python main.py backtest --start 20220101 --end 20251231 --robust --push
 
 7 个策略（S1 VCP + S2–S7 替代策略）在真实库上的全区间回测结果见
 [`docs/STRATEGY-BACKTEST.md`](docs/STRATEGY-BACKTEST.md)：每个策略一份「闸门开 / 关」对照
-（信号数、成交、胜率、期望 R、Profit Factor、最大回撤、费用、闸门天数），以及 2026-12-26 复核时修掉的 6 处缺陷。
+（信号数、成交、胜率、期望 R、Profit Factor、最大回撤、费用、闸门天数）、2026-12-26 复核时修掉的 6 处缺陷，
+以及一轮 §6.3 调参（只调 `key_params`、只看样本内：`panic_rebound` 版本 2/3 让样本内从 −0.21 变成 +0.12，
+但样本外 −0.24 → 仍 ❌；其余 6 个策略没有合规调整，7 个策略仍 ✅0 / 🟡0 / ❌7）。
 
 ```bash
 python main.py backtest --start 20211103 --end 20261227 --strategy <名称>|all   # 加 --no-regime 为关闸对照

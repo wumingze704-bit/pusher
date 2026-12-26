@@ -1,0 +1,50 @@
+[
+  {
+    "param": "TAKE_PROFIT",
+    "value": 0.096,
+    "n_trades": 19,
+    "expectancy_r": -0.015000072078462644,
+    "profit_factor": 1.219969186220709,
+    "max_drawdown": 0.08994100692037788
+  },
+  {
+    "param": "TAKE_PROFIT",
+    "value": 0.12,
+    "n_trades": 18,
+    "expectancy_r": 0.12204276395480355,
+    "profit_factor": 1.527659760120381,
+    "max_drawdown": 0.08994100692037788
+  },
+  {
+    "param": "TAKE_PROFIT",
+    "value": 0.144,
+    "n_trades": 18,
+    "expectancy_r": 0.2555766801148579,
+    "profit_factor": 1.7905491985919797,
+    "max_drawdown": 0.08994100692037788
+  },
+  {
+    "param": "TIME_STOP",
+    "value": 5,
+    "n_trades": 19,
+    "expectancy_r": 0.010412719936352037,
+    "profit_factor": 1.2664403979122396,
+    "max_drawdown": 0.08994100692037788
+  },
+  {
+    "param": "TIME_STOP",
+    "value": 6,
+    "n_trades": 19,
+    "expectancy_r": 0.12088647366456425,
+    "profit_factor": 1.4980492265106113,
+    "max_drawdown": 0.08994100692037788
+  },
+  {
+    "param": "TIME_STOP",
+    "value": 7,
+    "n_trades": 19,
+    "expectancy_r": 0.12088647366456425,
+    "profit_factor": 1.4980492265106113,
+    "max_drawdown": 0.08994100692037788
+  }
+]

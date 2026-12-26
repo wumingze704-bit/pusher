@@ -1,0 +1,48 @@
+{
+  "panic_rebound": [
+    {
+      "param": "DROP_MAX",
+      "value": -0.08,
+      "n_trades": 19,
+      "expectancy_r": 0.01521243218013508,
+      "profit_factor": 1.3794665313173533
+    },
+    {
+      "param": "DROP_MAX",
+      "value": -0.1,
+      "n_trades": 19,
+      "expectancy_r": 0.010412719936352037,
+      "profit_factor": 1.2664403979122396
+    },
+    {
+      "param": "DROP_MAX",
+      "value": -0.12,
+      "n_trades": 19,
+      "expectancy_r": 0.010412719936352037,
+      "profit_factor": 1.2664403979122396
+    }
+  ],
+  "zt_pullback": [
+    {
+      "param": "VOL_RATIO_MAX",
+      "value": 0.2304,
+      "n_trades": 6,
+      "expectancy_r": 1.2356939379264285,
+      "profit_factor": 2.735276581112696
+    },
+    {
+      "param": "VOL_RATIO_MAX",
+      "value": 0.288,
+      "n_trades": 23,
+      "expectancy_r": 0.10541890783928308,
+      "profit_factor": 1.0444852128455298
+    },
+    {
+      "param": "VOL_RATIO_MAX",
+      "value": 0.3456,
+      "n_trades": 51,
+      "expectancy_r": -0.15225004697470063,
+      "profit_factor": 0.702791327124643
+    }
+  ]
+}

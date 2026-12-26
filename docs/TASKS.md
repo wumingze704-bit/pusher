@@ -359,6 +359,11 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 - **状态**：✅ 代码、测试与服务器验证已完成（2026-12-26）：X1–X11 全部落地；X12 在 `/opt/vcp_strategies` 上运行 `strategy-validate all`（区间 20211103–20261226，13 分钟，峰值 734MB），结果 ✅0 / 🟡0 / ❌7（`reports/strategies/COMPARE.md`）；`config.ACTIVE_STRATEGIES` 保持 `("vcp",)`；交付说明见 `reports/T20_delivery.md`
   - 2026-12-26 复核（第三轮）：修复 6 处与文档不一致 / 会让回测失败的缺陷（`dip_below` 成交价未夹在当天最高价内导致审计抛 `AuditError`、S4 回调低点窗口少 1 根、`STATUS.json` / `summary.json` 出现裸 `NaN`、`indicators.py` 不可达代码、`fb_relay` docstring 触发涨幅写错、`strategies` 包缺少 §8 列出的导出）；离线测试 693 → 716 passed；7 个策略 × 闸门开/关 + 多策略组合共 15 次全区间回测全部通过审计，结果见 **`docs/STRATEGY-BACKTEST.md`**（仍为 ✅0 / 🟡0 / ❌7，未调整任何参数）
   - 2026-12-26 规则变更（项目所有者确认）：**影子交易增加同时持仓名额上限 `MAX_POSITIONS`**（DESIGN-SPEC §4.9、STRATEGIES §3.3）。此前影子交易互相独立、不设名额，高信号策略（`zt_pullback` 1,417、`momentum_pullback` 7,769、`breakout20` 117,215 个信号）的 120 日累计 R 回撤达上千 R，健康度规则长期成立、闸门长期「暂停」，三个策略分别只成交 5 / 4 / 0 笔。修改后（未动任何策略参数）：VCP 33 → 50 笔、`zt_pullback` 5 → 66 笔、`momentum_pullback` 4 → 74 笔、`breakout20` 0 → 11 笔；VCP 的最大回撤由 17.4% 变为 23.6%（闸门放松的直接结果，仍低于关闸的 27.1%）。全部结果见 `docs/STRATEGY-BACKTEST.md`
+  - 2026-12-26 §6.3 调参（项目所有者要求）：只看样本内做单参数扫描（±20% / 最佳方向 +2 档 / 全部 `key_params` ±40%），
+    只有 `panic_rebound` 找到满足规则的稳定性：版本 2 `DROP_MAX` −0.15 → −0.10（样本内 −0.21 → +0.010，±20% 邻档 −0.08 / −0.12 也为正）、
+    版本 3 `TIME_STOP` 5 → 6（+0.010 → +0.121，邻档 5 / 7 为正），写入 `config.STRATEGY_PARAMS`；
+    样本外 30 笔仍 −0.24（费用翻倍 −0.41、随机分位 0、敏感性「可能过拟合」）→ 仍 ❌；其余 6 个策略无合规调整。
+    探索明细在 `reports/strategies/is_tuning_*.json`，过程与结论见 `docs/STRATEGY-BACKTEST.md` §1.3
 - **依赖**：T12、T13、T14（建议在系统测试通过之后）
 - **输入**：`docs/STRATEGIES.md`（全文）
 - **说明**：把策略改为可切换的插件，在 VCP 之外实现 6 个替代策略，接入回测、风险闸门、扫描和推送，按统一标准验证每个策略的状态（通过 / 观察 / 未通过）。

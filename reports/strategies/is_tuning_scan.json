@@ -1,0 +1,187 @@
+{
+  "vcp": {
+    "param": "DECAY_MAX",
+    "base": 0.85,
+    "direction": "up",
+    "rows": [
+      {
+        "param": "DECAY_MAX",
+        "value": 1.224,
+        "n_trades": 24,
+        "expectancy_r": -0.173879948003661,
+        "profit_factor": 0.7336322439350411,
+        "max_drawdown": 0.09344960958513227
+      },
+      {
+        "param": "DECAY_MAX",
+        "value": 1.4687999999999997,
+        "n_trades": 24,
+        "expectancy_r": -0.173879948003661,
+        "profit_factor": 0.7336322439350411,
+        "max_drawdown": 0.09344960958513227
+      }
+    ]
+  },
+  "fb_relay": {
+    "param": "BAD_BOARD",
+    "base": 0.95,
+    "direction": "down",
+    "rows": [
+      {
+        "param": "BAD_BOARD",
+        "value": 0.6080000000000001,
+        "n_trades": 31,
+        "expectancy_r": -0.001625049952084391,
+        "profit_factor": 0.8389275945008561,
+        "max_drawdown": 0.06443725511760823
+      },
+      {
+        "param": "BAD_BOARD",
+        "value": 0.4864000000000001,
+        "n_trades": 31,
+        "expectancy_r": -0.001625049952084391,
+        "profit_factor": 0.8389275945008561,
+        "max_drawdown": 0.06443725511760823
+      }
+    ]
+  },
+  "zt_pullback": {
+    "param": "TIME_STOP",
+    "base": 8,
+    "direction": "up",
+    "rows": [
+      {
+        "param": "TIME_STOP",
+        "value": 12,
+        "n_trades": 33,
+        "expectancy_r": -0.5137140993485327,
+        "profit_factor": 0.28132326375515465,
+        "max_drawdown": 0.1373921663568589
+      },
+      {
+        "param": "TIME_STOP",
+        "value": 14,
+        "n_trades": 45,
+        "expectancy_r": -0.3439200154402418,
+        "profit_factor": 0.40412416354183955,
+        "max_drawdown": 0.19320694044039244
+      }
+    ]
+  },
+  "momentum_pullback": {
+    "param": "TRAIL_MA",
+    "base": 10,
+    "direction": "up",
+    "rows": [
+      {
+        "param": "TRAIL_MA",
+        "value": 14,
+        "n_trades": 20,
+        "expectancy_r": -0.256622889893941,
+        "profit_factor": 0.35895471193772155,
+        "max_drawdown": 0.08573907056155416
+      },
+      {
+        "param": "TRAIL_MA",
+        "value": 17,
+        "n_trades": 18,
+        "expectancy_r": -0.4122981817409295,
+        "profit_factor": 0.08835005097296335,
+        "max_drawdown": 0.08685908580701807
+      }
+    ]
+  },
+  "box_breakout": {
+    "param": "BOX_DAYS",
+    "base": 30,
+    "direction": "up",
+    "rows": [
+      {
+        "param": "BOX_DAYS",
+        "value": 43,
+        "n_trades": 6,
+        "expectancy_r": -0.1456391714701923,
+        "profit_factor": 0.6592884603395356,
+        "max_drawdown": 0.022732301212674222
+      },
+      {
+        "param": "BOX_DAYS",
+        "value": 52,
+        "n_trades": 2,
+        "expectancy_r": -0.29386013257955396,
+        "profit_factor": 0.02098913202073189,
+        "max_drawdown": 0.011196545687662485
+      }
+    ]
+  },
+  "panic_rebound": {
+    "param": "DROP_MAX",
+    "base": -0.15,
+    "direction": "down",
+    "rows": [
+      {
+        "param": "DROP_MAX",
+        "value": -0.06,
+        "n_trades": 18,
+        "expectancy_r": -0.19928567702266253,
+        "profit_factor": 0.9095619283145171,
+        "max_drawdown": 0.09589479456310024
+      },
+      {
+        "param": "DROP_MAX",
+        "value": -0.09,
+        "n_trades": 19,
+        "expectancy_r": -0.1401104181621342,
+        "profit_factor": 1.046672940075327,
+        "max_drawdown": 0.09171734045464397
+      },
+      {
+        "param": "DROP_MAX",
+        "value": -0.096,
+        "n_trades": 19,
+        "expectancy_r": 0.010412719936352037,
+        "profit_factor": 1.2664403979122396,
+        "max_drawdown": 0.08994100692037788
+      },
+      {
+        "param": "DROP_MAX",
+        "value": -0.12,
+        "n_trades": 19,
+        "expectancy_r": 0.010412719936352037,
+        "profit_factor": 1.2664403979122396,
+        "max_drawdown": 0.08994100692037788
+      },
+      {
+        "param": "DROP_MAX",
+        "value": -0.144,
+        "n_trades": 15,
+        "expectancy_r": -0.20666700221719977,
+        "profit_factor": 0.9587086387127266,
+        "max_drawdown": 0.08994100692037788
+      }
+    ]
+  },
+  "breakout20": {
+    "param": "EXIT_DAYS",
+    "base": 10,
+    "direction": "down",
+    "rows": [
+      {
+        "param": "EXIT_DAYS",
+        "value": 6,
+        "n_trades": 4,
+        "expectancy_r": -0.5190959756291733,
+        "profit_factor": 0.1623319300134703,
+        "max_drawdown": 0.02443645301109354
+      },
+      {
+        "param": "EXIT_DAYS",
+        "value": 5,
+        "n_trades": 4,
+        "expectancy_r": -0.5190959756291733,
+        "profit_factor": 0.1623319300134703,
+        "max_drawdown": 0.02443645301109354
+      }
+    ]
+  }
+}

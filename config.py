@@ -61,7 +61,12 @@ BS_PUSH_MINUTES: float = 40.0  # 估算耗时超过该分钟数时，拉取开�
 
 # 策略切换（STRATEGIES §2.5）：改这一行即可切换；可以同时启用多个，排在前面的优先
 ACTIVE_STRATEGIES: tuple[str, ...] = ("vcp",)
-STRATEGY_PARAMS: dict[str, dict] = {}  # 按策略名覆盖参数，只允许 §6.3 规定的调整（key_params）
+STRATEGY_PARAMS: dict[str, dict] = {
+    # §6.3 调参（2026-12-26）：panic_rebound 版本 2 → DROP_MAX −0.15→−0.10（样本内 −0.21 → +0.010，
+    # ±20% 邻档 −0.08 / −0.12 也为正）→ 版本 3 → TIME_STOP 5→6（样本内 +0.010 → +0.121，
+    # 邻档 5 / 7 为正）。每次只改一个 key_param，只看样本内；详见 docs/STRATEGY-BACKTEST.md §1.3
+    "panic_rebound": {"DROP_MAX": -0.10, "TIME_STOP": 6},
+}  # 按策略名覆盖参数，只允许 §6.3 规定的调整（key_params）
 SHADOW_ALL_STRATEGIES: bool = True  # 每天为全部已注册策略计算影子交易，用于每周的策略体检
 
 _HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
