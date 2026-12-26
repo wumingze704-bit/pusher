@@ -359,3 +359,18 @@ cd /opt/vcp_test && /opt/vcp/.venv/bin/python reports/test/scripts/c_scenarios.p
 
 
 
+---
+
+## 11. 2026-12-26 追加：三项遗留的处理
+
+| 编号 | 状态 | 说明 |
+| --- | --- | --- |
+| T14-1（内存） | ✅ 已关闭 | 项目所有者决定提高预算：`config.BACKTEST.MAX_BT_MEM_MB` 由 **480 → 800MB**（实测峰值 521–532MB 在新预算内）。测试「估算超过上限时拒绝运行」改用 `config` 的当前值，不需要改断言。 |
+| T07-1 / T18-3 | ⏳ 仍待时间窗口 | 需要下一个交易日 16:30 的定时运行与周六 11:00 的 `reconcile`，与代码无关。 |
+| T06 / T15 / T17 的 live 项 | ➖ 不影响回测 | live 测试只覆盖联网路径（快照数据源、BaoStock 会话、`notify-test`、除权查询），不参与回测与验证的计算；离线用例全部通过，本轮未重跑 live。 |
+
+同时在这一天完成的变更（详见 `docs/TASKS.md` T19 / T20 与 `docs/STRATEGY-BACKTEST.md`）：
+
+- T19（持仓跟踪与离场提醒）实现并测试（`tests/test_holdings.py` 21 个用例）。
+- 影子交易增加同时持仓名额上限 `MAX_POSITIONS`（DESIGN-SPEC §4.9）——高信号策略不再被健康度规则长期「暂停」。
+

@@ -10,7 +10,8 @@ import pytest
 
 import config
 import vcp_engine as ve
-from tests.helpers import poison_panel, random_walk_panel, staggered_vcp_panel, truncate_panel
+from strategies import base as strategy_base
+from tests.helpers import make_panel, poison_panel, random_walk_panel, staggered_vcp_panel, truncate_panel
 
 SP = config.STRATEGY
 RP = config.RISK
@@ -231,6 +232,60 @@ def test_close_break_counts_as_stop_and_fail_rate_uses_known_trades():
     states = build_states(m, stats_at)
     assert states[16].mult == 0.5
     assert any(r.startswith("突破失败率 80%") for r in states[16].reasons)
+
+
+class _AlwaysStrategy:
+    """测试用策略：每天对每只股票都发信号，止损放宽到 8%、不设均线/时间止损（用于检验名额上限）。"""
+
+    name = "always"
+    label = "always"
+    regime_exempt = frozenset()
+
+    def prefilter(self, f, panel):
+        return np.asarray(panel.traded, dtype=bool)
+
+    def detect(self, panel, f, j, t):
+        return None if t < 1 else ve.Setup(kind="always", metrics={}, values={})
+
+    def plan(self, setup, panel, f, j, t, rp, bp, capital, mult):
+        raw = int(np.asarray(panel.close_raw)[t, j])
+        px = raw / 100.0
+        up, _ = strategy_base.next_day_limits(raw, rp)
+        trigger = strategy_base.floor_tick(px * 1.01)
+        if strategy_base._cents(trigger) >= strategy_base._cents(up):
+            return ve.Reject("突破需涨停")
+        buy_limit = min(strategy_base.floor_tick(trigger * float(rp.BUY_LIMIT_MULT)), up)
+        stop = strategy_base.clamp_stop(strategy_base.floor_tick(buy_limit * 0.90), buy_limit, rp)
+        return strategy_base.make_order_plan(
+            trigger, buy_limit, stop, raw, rp, bp, int(np.asarray(panel.dates)[t]), capital, mult,
+            strategy=self.name, entry_type="break_above", exit=ve.ExitSpec(),
+        )
+
+    def score(self, setup, f, j, t):
+        return 1.0
+
+
+def test_shadow_trades_respect_position_capacity():
+    """影子交易的名额上限：同时占用的名额不超过 MAX_POSITIONS（与组合回测的口径一致）。"""
+    n_days, n_codes = 20, 6
+    panel = make_panel(
+        np.full((n_days, n_codes), 10.0),
+        high=np.full((n_days, n_codes), 10.3),
+        low=np.full((n_days, n_codes), 9.9),
+        listed_days=300,
+    )
+    feats = ve.FeatureStub(panel)
+    strat = _AlwaysStrategy()
+    limited = ve._shadow_trades(panel, feats, SP, RP, BP, 0, n_days - 1, strategy=strat)
+    assert limited, "合成面板上应当有影子交易"
+    busy: dict[int, int] = {}
+    for item in limited:
+        for day in range(int(item["entry_idx"]), int(item["exit_idx"]) + 1):
+            busy[day] = busy.get(day, 0) + 1
+    assert max(busy.values()) <= int(RP.MAX_POSITIONS)
+    assert len(limited) == int(RP.MAX_POSITIONS)  # 全部持有到最后一天，名额被第一批占满
+    unlimited = ve._shadow_trades(panel, feats, SP, RP, BP, 0, n_days - 1, strategy=strat, capacity=0)
+    assert len(unlimited) > len(limited)
 
 
 def test_shadow_trades_use_shadow_capital_and_one_lot_fallback(monkeypatch):

@@ -1,6 +1,6 @@
-# TASKS —— 分步实现清单
+﻿# TASKS —— 分步实现清单
 
-> 系统测试：2026-12-25，通过 79 项，未通过 3 项，跳过 2 项，见 `reports/test/TEST_REPORT.md`（第二轮修复后；未通过：T07-1 / T18-3 待下一个交易日的定时运行与周六对账、T14-1 稳健性检验内存 521–532MB > 480MB）
+> 系统测试：2026-12-25，通过 79 项，未通过 3 项，跳过 2 项，见 `reports/test/TEST_REPORT.md`（第二轮修复后；未通过：T07-1 / T18-3 待下一个交易日的定时运行与周六对账、T14-1 稳健性检验内存 521–532MB > 480MB）。**2026-12-26：项目所有者决定提高内存预算，`MAX_BT_MEM_MB` 由 480 提到 800 → T14-1 的内存项不再超限**
 
 > 配合 `DESIGN_SPEC.md` 使用。每个任务在一个新的 AI 对话窗口中完成：把 **DESIGN_SPEC.md 全文 + 本文件中对应的任务段落 + 依赖任务已生成的代码文件** 一起交给 AI。
 > 每个任务通过验收后再进入下一个任务。
@@ -283,7 +283,7 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
   - [x] 相同输入运行两次，结果完全相同（`test_robustness_is_deterministic`：JSON 序列化逐字符比较）
   - [x] 合成数据中只有 10 笔交易时出现"样本不足"标记；人为构造一个对参数敏感的场景时出现"可能过拟合"标记（`test_bootstrap_flags_insufficient_sample_at_ten_trades`、`test_sensitivity_flags_possible_overfit_when_expectancy_flips`）
   - [x] 特征只计算一次（用计数器或 mock 断言）（`test_features_computed_only_once`：`compute_features` 调用计数 == 1）
-  - [x] 真实库上完整运行：在交付说明中记录总耗时和 `ru_maxrss`（≤ 480MB）（1,249 个交易日 × 3,351 只：190.6 秒、RSS 388.4MB，结论已写入 `README.md`）
+  - [x] 真实库上完整运行：在交付说明中记录总耗时和 `ru_maxrss`（≤ `MAX_BT_MEM_MB`，2026-12-26 由 480 提到 800）（1,249 个交易日 × 3,351 只：190.6 秒、RSS 388.4MB，结论已写入 `README.md`）
 
 ## T15 微信推送 `notifier.py`
 
@@ -322,7 +322,7 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
   - [x] `daily_update` 抛异常 → 发送告警，不执行扫描，退出码为 1（`test_daily_update_error_sends_alert_and_skips_scan`）
   - [x] 同时启动两个进程 → 第二个进程立即退出（`test_file_lock_is_exclusive`、`test_second_instance_returns_immediately`）
   - [x] `catchup`：今天已推送 → 只执行每日抽检；已更新但未推送 → 重新扫描并推送；未更新 → 使用 BaoStock；抽检发现系统性问题且结果变化 → 发送更正推送，结果未变化 → 不发送（`test_catchup_*` 共 5 个）
-  - [x] `backtest --robust` 生成 §4.10 列出的全部报告文件；内存估算超过 480MB 时拒绝运行（`test_backtest_robust_writes_all_report_files`、`test_backtest_refuses_when_memory_estimate_exceeds_limit`、`test_backtest_memory_estimate_matches_design_budget`）
+  - [x] `backtest --robust` 生成 §4.10 列出的全部报告文件；内存估算超过 `MAX_BT_MEM_MB`（2026-12-26 起 800MB）时拒绝运行（`test_backtest_robust_writes_all_report_files`、`test_backtest_refuses_when_memory_estimate_exceeds_limit`、`test_backtest_memory_estimate_matches_design_budget`）
   - [ ] `daily --dry-run` 在真实库上完整运行并输出 markdown，耗时 < 2 分钟，`ru_maxrss` ≤ 400MB（东京服务器实测 2026-12-25：**在东财快照阶段失败**，`Push2RateLimitError` 连续 4 次，退出码 1、耗时 87.75 秒、RSS 174.7MB，库与 state 未改动；**说明东财 push2 对东京 IP 同样限流**，必须先做 T07A（附录 D，数据源链 + BaoStock 兜底）才能跑通 daily。**T07A 完成后 2026-12-25 复测**：`daily --dry-run` 正常结束并输出 markdown（数据源 tx，写入 3,185 行、除权 8 只），最大内存 345MB ≤ 400MB；耗时 2:59.95（其中 BaoStock `query_stock_basic` 网络错误重试约 2 分钟，核心阶段腾讯快照 23.5 秒 + 校验/写库 17 秒 + 扫描 2.5 秒），见 `reports/test/TEST_REPORT.md` T17-1）
 
 ## T18 部署与端到端联调
@@ -341,14 +341,24 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 
 ## T19（可选）持仓跟踪与离场提醒
 
+- **状态**：✅ 已完成（2026-12-26）· 规格见 `docs/DESIGN-SPEC.md` §4.15 · `tests/test_holdings.py` 21 passed
 - **依赖**：T18
-- **输出**：`data/holdings.csv`（code、shares、entry_price、entry_date、stop），由使用者手动维护；每日报告增加"持仓"区：当前止损价、是否触发保本上移、是否收盘跌破 MA20 或 MA10、次日是否除权
-- **验收**：离场判断与 `simulate_exit` 共用同一套规则函数；每种提醒都有合成数据测试
+- **输出**：
+  - `data/holdings.csv`（`code, shares, entry_price, entry_date, stop`，可选 `take_profit` / `strategy`），由使用者手动维护；`data_manager.load_holdings()` / `write_holdings_template()`
+  - `vcp_engine.evaluate_holdings(panel, holdings, bp, sp, names=None, today_idx=None)`：按**实际（不复权）价 `P^h / G`** 逐日推进，直接复用 `simulate_exit` 的 `_step_position` / `_update_position`
+  - `data_manager.next_day_ex_notes(codes, next_day)`：持仓的次日除权（best-effort，失败写「未能确认」）
+  - `notifier.format_holdings(rows)`：日报的「持仓」区（当前止损价、是否触发保本上移、是否收盘跌破 MA20 / MA10、时间止损到期日、次日是否除权、次日开盘卖出的原因）；`main.run_scan` 把结果放进 `ScanResult.holdings`，`python main.py holdings` 可单独打印
+- **验收**：
+  - [x] 离场判断与 `simulate_exit` 共用同一套规则函数（`_step_position` / `_update_position` / `_ma_arrays` / `_initial_take_profit`，见 `test_breakeven_stop_moves_after_one_and_half_r`、`test_close_break_on_entry_day_sells_next_open`、`test_ma_break_sets_next_open_sell`）
+  - [x] 每种提醒都有合成数据测试：保本上移、收盘破位、盘中止损「应已离场」、MA20 跌破、浮盈 ≥ 20% 改 MA10、时间止损到期日（用 `fb_relay` 的 `ExitSpec`）、被 ST、次日除权、未知策略 / 未知代码 / 入场日非法
+  - [x] 没有持仓记录时日报版式逐字不变（既有 6 个 golden 文件仍通过；`test_daily_report_adds_holdings_section_only_when_present`）
+  - [x] 时间止损到期日取自策略的 `ExitSpec`（STRATEGIES §7 的要求：启用 S2 / S3 / S6 前必须有持仓提醒）
 
 ## T20 替代策略库与策略切换
 
 - **状态**：✅ 代码、测试与服务器验证已完成（2026-12-26）：X1–X11 全部落地；X12 在 `/opt/vcp_strategies` 上运行 `strategy-validate all`（区间 20211103–20261226，13 分钟，峰值 734MB），结果 ✅0 / 🟡0 / ❌7（`reports/strategies/COMPARE.md`）；`config.ACTIVE_STRATEGIES` 保持 `("vcp",)`；交付说明见 `reports/T20_delivery.md`
-  - 2026-12-26 复核（第三轮）：修复 6 处与文档不一致 / 会让回测失败的缺陷（`dip_below` 成交价未夹在当天最高价内导致审计抛 `AuditError`、S4 回调低点窗口少 1 根、`STATUS.json` / `summary.json` 出现裸 `NaN`、`indicators.py` 不可达代码、`fb_relay` docstring 触发涨幅写错、`strategies` 包缺少 §8 列出的导出）；离线测试 693 passed；7 个策略 × 闸门开/关 + 多策略组合共 15 次全区间回测全部通过审计，结果见 **`docs/STRATEGY-BACKTEST.md`**（仍为 ✅0 / 🟡0 / ❌7，未调整任何参数）
+  - 2026-12-26 复核（第三轮）：修复 6 处与文档不一致 / 会让回测失败的缺陷（`dip_below` 成交价未夹在当天最高价内导致审计抛 `AuditError`、S4 回调低点窗口少 1 根、`STATUS.json` / `summary.json` 出现裸 `NaN`、`indicators.py` 不可达代码、`fb_relay` docstring 触发涨幅写错、`strategies` 包缺少 §8 列出的导出）；离线测试 693 → 716 passed；7 个策略 × 闸门开/关 + 多策略组合共 15 次全区间回测全部通过审计，结果见 **`docs/STRATEGY-BACKTEST.md`**（仍为 ✅0 / 🟡0 / ❌7，未调整任何参数）
+  - 2026-12-26 规则变更（项目所有者确认）：**影子交易增加同时持仓名额上限 `MAX_POSITIONS`**（DESIGN-SPEC §4.9、STRATEGIES §3.3）。此前影子交易互相独立、不设名额，高信号策略（`zt_pullback` 1,417、`momentum_pullback` 7,769、`breakout20` 117,215 个信号）的 120 日累计 R 回撤达上千 R，健康度规则长期成立、闸门长期「暂停」，三个策略分别只成交 5 / 4 / 0 笔。修改后（未动任何策略参数）：VCP 33 → 50 笔、`zt_pullback` 5 → 66 笔、`momentum_pullback` 4 → 74 笔、`breakout20` 0 → 11 笔；VCP 的最大回撤由 17.4% 变为 23.6%（闸门放松的直接结果，仍低于关闸的 27.1%）。全部结果见 `docs/STRATEGY-BACKTEST.md`
 - **依赖**：T12、T13、T14（建议在系统测试通过之后）
 - **输入**：`docs/STRATEGIES.md`（全文）
 - **说明**：把策略改为可切换的插件，在 VCP 之外实现 6 个替代策略，接入回测、风险闸门、扫描和推送，按统一标准验证每个策略的状态（通过 / 观察 / 未通过）。

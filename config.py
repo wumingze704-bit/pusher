@@ -212,7 +212,7 @@ class BacktestParams:
     BOOTSTRAP_N: int = 2000
     RANDOM_SEEDS: int = 20
     SENS_PCT: float = 0.2
-    MAX_BT_MEM_MB: float = 480.0
+    MAX_BT_MEM_MB: float = 800.0  # 20261226 起由 480 提到 800（稳健性检验实测峰值 521–532MB）
 
     @property
     def stamp_duty_schedule(self) -> tuple[tuple[int, float], ...]:
@@ -239,6 +239,7 @@ class Paths:
     lock_file: Path
     log_dir: Path
     report_dir: Path
+    holdings_file: Path = Path("data/holdings.csv")  # T19：使用者手动维护的持仓表
 
     @classmethod
     def under(cls, root: Path | str) -> "Paths":
@@ -256,6 +257,7 @@ class Paths:
             lock_file=data_dir / ".lock",
             log_dir=base / "logs",
             report_dir=base / "reports",
+            holdings_file=data_dir / "holdings.csv",
         )
 
     @property

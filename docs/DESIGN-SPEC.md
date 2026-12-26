@@ -104,8 +104,8 @@ vcp/
 ├── .env.example         # WXPUSHER_APP_TOKEN=... WXPUSHER_UIDS=...
 ├── tests/               # pytest；联网测试标记 @pytest.mark.live
 ├── deploy/              # crontab.txt（可选 systemd 单元文件）
-├── data/                # .gitignore
-├── reports/             # 回测报告，.gitignore
+├── data/                # 日线库、state.json；holdings.csv（T19，使用者手动维护的持仓表）
+├── reports/             # 回测报告、验证报告（入库）
 └── logs/                # .gitignore；RotatingFileHandler 5MB × 3
 ```
 
@@ -335,7 +335,7 @@ load_panel(n_bars: int | None, end_date: int | None) -> Panel
 | `.bak` 备份           | 同上                                                            | `data/` 总占用 ≤ 200MB                                                   |
 | 每日写库              | 约 380MB                                                        | 500MB                                                                    |
 | 实盘扫描（400 根）    | 面板和指标约 120MB，加上计算 `G` 时的临时数据约 100MB，约 250MB | 300MB                                                                    |
-| 回测（全部 1,250 根） | 约 430MB（价格类为 float32）                                    | **500MB**；运行前估算，超过 480MB 时拒绝运行并提示缩短区间               |
+| 回测（全部 1,250 根） | 约 430MB（价格类为 float32），稳健性检验实测峰值 521–532MB       | **800MB**（`MAX_BT_MEM_MB`，2026-12-26 由 480 提到 800）；运行前估算，超过时拒绝运行并提示缩短区间 |
 
 内存控制规则：价格类宽表用 float32，复权因子和累加器用 float64，派生指标用 float32；布尔条件逐步合并为一个 mask，中间数组用完立即 `del`；禁止对整张长表做 `groupby().apply()`。所有内存验收都用 `resource.getrusage(RUSAGE_SELF).ru_maxrss` 测量。
 
@@ -585,6 +585,7 @@ vol_pctl_t    = vol20_t 在 [t−249, t] 内的百分位
 
 - 来源：第一阶段的全部信号，不经过闸门，不受资金约束。信号日为 s，在 s+1 日按 §4.10 的成交模型触发。
 - 每笔影子交易用 `simulate_exit` 独立模拟，影子交易之间不考虑重叠。股数取 `position_size(equity=cash=SHADOW_CAPITAL, mult=1)`，为 0 时按 1 手，这样最低 5 元佣金的影响也计入影子交易。`SHADOW_CAPITAL` 是固定值（默认 20,000），不随使用者每天更新的 `CAPITAL` 变化，以保证实盘与回测的闸门结果一致。
+- **同时持仓名额上限**（2026-12-26）：影子交易同时占用的名额不超过 `MAX_POSITIONS`（默认 3），同一信号日按评分取前列；名额的占用口径与组合回测一致（入场日 d 到离场日 `exit_idx` 都占用一个名额，组合回测的可开仓数也是按开盘前持仓数计算的）。这样「影子回撤 ≥ 7R ≈ 1.5% 风险下账户回撤 10%」的对应关系才对高信号策略成立——否则一天几十上百笔互相独立的影子交易在 120 日窗口里累计出上千 R 的回撤，健康度规则长期成立、闸门长期「暂停」。
 - 结果以 R 计：`R = 扣费后盈亏 / 计划止损亏损（含费）`，与 §4.10 的定义相同。
 - t 日只能使用 t 日已知的结果：已平仓交易在**卖出成交日** ≤ t 时才计入；"5 个交易日内止损"在 `min(止损日, 入场日 + 5)` ≤ t 时才可知。
 - t 日只统计触发日落在 `[t−119, t]` 内的影子交易。每笔交易相互独立，因此结果与面板从哪一天开始加载无关。
@@ -748,6 +749,27 @@ time_stop_days / hold_while_limit_up / donchian_exit`；`simulate_exit` 读取 `
 判定标准与状态（✅ 通过 / 🟡 观察 / ❌ 未通过）、`STATUS.json`、`<名称>_validation.md`、`COMPARE.md` 与
 每周「策略体检」；`key_params` 最多测试 5 个版本（§6.3）。
 
+### 4.15 持仓跟踪与离场提醒（T19）
+
+`data/holdings.csv` 由使用者手动维护，列：`code, shares, entry_price, entry_date, stop`，
+可选 `take_profit`（止盈价，0 或空表示按策略的 `take_profit_pct` 计算）与 `strategy`（默认 `vcp`）。
+空行与 `#` 开头的行被忽略；字段不合法的行跳过并记警告，不影响每日流程。
+
+- `data_manager.load_holdings(path=None)`：读取并校验持仓表（文件不存在返回空列表）；
+  `write_holdings_template()` 写一份只有表头和注释的模板（已存在不覆盖）。
+- `vcp_engine.evaluate_holdings(panel, holdings, bp, sp, names=None, today_idx=None)`（纯函数）：
+  把该股票的价格换算成**实际（不复权）价** `P^h / G`，从入场日起逐日推进到 `today_idx`，
+  **直接复用** `simulate_exit` 的 `_step_position` / `_update_position`（同一套离场规则函数），
+  返回当前止损价（含保本上移）、`breakeven_moved`、`tightened`、是否收盘跌破 MA20 / MA10、
+  时间止损到期日与剩余天数、次日开盘卖出的原因 `pending`，以及「按规则应已离场」的日期 / 价格 / 原因。
+- 离场规格：已注册策略用它的 `exit_spec(bp)`（时间止损到期日因此来自 S2 / S3 / S6 的 `ExitSpec`，
+  满足 STRATEGIES §7「启用带时间止损的策略前先做持仓提醒」）；未知策略退回 VCP 默认规格并附说明。
+- `data_manager.next_day_ex_notes(codes, next_day)`：持仓股的次日除权检查（best-effort，失败写「未能确认」）。
+- `notifier.format_holdings(rows)`：日报的「持仓」段（放在离场纪律之前）；没有持仓时返回空字符串，
+  日报版式与既有 golden 文件逐字一致。
+- `main.run_scan` 在 `scan` 与次日除权之后调用 `_attach_holdings`，结果放进 `ScanResult.holdings`；
+  `python main.py holdings` 可单独打印同一段提醒（不推送）。
+
 ## 5. 推送 `notifier.py`
 
 **WxPusher 接口**：`POST https://wxpusher.zjiecode.com/api/send/message`
@@ -811,6 +833,7 @@ python main.py backtest --start 20220101 --end 20251231 [--robust] [--no-regime]
                                               # --strategy <名称>|all|a,b（缺省 = config.ACTIVE_STRATEGIES）
 python main.py strategy-list                  # 列出已注册的策略、验证状态、是否启用
 python main.py strategy-validate <名称>|all [--start] [--end]   # 按 STRATEGIES §6 验证并更新状态
+python main.py holdings                       # T19：打印持仓与离场提醒（data/holdings.csv）
 python main.py notify-test                    # 发送测试消息
 ```
 
@@ -892,7 +915,7 @@ finally:
 | 冷启动中途崩溃                                          | 先写批次文件再更新 codes_done；重新运行时只处理未完成和 retry 中的代码                     |
 | 闸门减半时 1 手兜底                                     | 兜底上限同步乘以 0.5（§4.5）                                                               |
 | 磁盘写入中断                                            | 原子替换，保留 `.bak`                                                                      |
-| 回测内存超限                                            | 运行前估算，超过 480MB 时拒绝运行并提示缩短区间                                            |
+| 回测内存超限                                            | 运行前估算，超过 800MB（`MAX_BT_MEM_MB`）时拒绝运行并提示缩短区间                          |
 | 回测结果不可信                                          | 自动审计不通过即判定回测失败；稳健性检验给出"样本不足"或"可能过拟合"标记                   |
 | 密钥泄露                                                | 只从环境变量读取，日志中最多显示前 4 位                                                    |
 
@@ -938,6 +961,9 @@ def reconcile(days: int = 10) -> dict
 def cross_check(n_codes: int) -> dict                                     # 跨源核对
 def load_panel(n_bars: int | None = None, end_date: int | None = None) -> Panel
 def annotate_next_day_ex(res: ScanResult, next_day: int) -> ScanResult
+def load_holdings(path: Path | str | None = None) -> list[dict]          # T19：读 data/holdings.csv（缺文件返回空）
+def write_holdings_template(path: Path | str | None = None) -> Path      # T19：写只有表头的模板（不覆盖）
+def next_day_ex_notes(codes, next_day: int) -> dict[int, str]            # T19：持仓股次日除权（失败写「未能确认」）
 
 # vcp_engine.py（纯函数，不做 I/O）
 def limit_up_cents(preclose_cents: int, pct: int = 10) -> int
@@ -967,7 +993,8 @@ def simulate_exit(panel, j: int, t_signal: int, plan_or_signal, bp: BacktestPara
 @dataclass class RegimeState: date, mult: float, level: str, reasons: list[str], metrics: dict
 def market_regime(panel, f: Features, sp, rp, bp, t_from: int, t_to: int) -> list[RegimeState]
 @dataclass class Candidate: code, name, score, rs_pct, pattern, plan, metrics: dict
-@dataclass class ScanResult: date, next_date, regime: RegimeState, funnel: dict, candidates, compact_list, rejects
+@dataclass class ScanResult: date, next_date, regime: RegimeState, funnel: dict, candidates, compact_list, rejects,
+                             sections: list[ScanSection], holdings: list[dict]   # holdings = T19 持仓提醒（可为空）
 def scan(panel, t_idx: int, sp, rp, capital: float, names: dict[int, str]) -> ScanResult
 @dataclass class BacktestResult: summary: dict, trades: pd.DataFrame, equity: pd.DataFrame, signals: pd.DataFrame,
                                  shadow: pd.DataFrame, regime: pd.DataFrame, audit: dict, robustness: dict | None
@@ -977,6 +1004,7 @@ def backtest(panel, start: int, end: int, sp, rp, bp, capital: float, regime_on:
 def audit_trades(res: BacktestResult, panel, sp, rp, bp) -> dict                 # 不通过抛 AuditError
 def robustness(panel, start: int, end: int, sp, rp, bp, capital: float) -> dict  # §4.12
 def scan(panel, t_idx, sp, rp, capital, names, strategies=None, statuses=None, bp=None) -> ScanResult
+def evaluate_holdings(panel, holdings, bp, sp, names=None, today_idx=None) -> list[dict]   # T19（§4.15）
 # strategies/（策略插件框架，§4.14）
 class Strategy(Protocol)             # name / label / window / warmup / min_listed / params / key_params /
                                      # regime_exempt / prefilter / detect / plan / score（+ 可选 score_batch）
@@ -1002,6 +1030,7 @@ def send_daily(rep, res) -> bool
 def send_correction(rep, res, reason: str) -> bool
 def send_alert(stage: str, exc: BaseException) -> None      # 永远不抛异常
 def send_report(title: str, md: str) -> bool                # 对账周报、回测摘要
+def format_holdings(rows) -> str                            # T19：日报的「持仓」段（空持仓返回 ""）
 ```
 
 ---
@@ -1063,7 +1092,7 @@ def send_report(title: str, md: str) -> bool                # 对账周报、回
 |          | BREAKEVEN_R                                                  | 1.5（保本价 = 入场价 + 每股往返费用，按实际股数计算）                               |                                     |
 |          | TRAIL_MA / TIGHT_MA / TIGHTEN_GAIN                           | 20 / 10 / 0.20                                                                      |                                     |
 |          | IS_RATIO / BOOTSTRAP_N / RANDOM_SEEDS / SENS_PCT             | 0.6 / 2000 / 20 / 0.2                                                               |                                     |
-|          | MAX_BT_MEM_MB                                                | 480                                                                                 |                                     |
+|          | MAX_BT_MEM_MB                                                | 800（2026-12-26 由 480 提高）                                                       |                                     |
 | 策略切换 | ACTIVE_STRATEGIES                                            | ("vcp",)；可同时启用多个，排在前面的优先                                            | 通过验证的任意组合                  |
 |          | STRATEGY_PARAMS                                              | {}（按策略名覆盖参数，只允许该策略的 key_params，最多测试 5 个版本）                | §6.3                                |
 |          | SHADOW_ALL_STRATEGIES                                        | True（每天为全部已注册策略计算影子交易，用于每周策略体检）                          |                                     |

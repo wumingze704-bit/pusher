@@ -344,8 +344,33 @@ def test_backtest_report_json_is_strict_when_summary_has_nan(paths):
     assert json.loads(audit_text)["note"] is None
 
 
+def test_attach_holdings_adds_rows_and_ex_notes(paths, monkeypatch):
+    """T19：``run_scan`` 的持仓挂载——读 holdings.csv、算离场提醒、查次日除权；失败时不影响扫描结果。"""
+    panel, _ = staggered_vcp_panel(n_vcp=1, n_dummy=1)
+    res = _fake_scan()
+    code = int(panel.codes[0])
+    row = {"code": code, "shares": 100, "entry_price": 10.0,
+           "entry_date": int(panel.dates[0]), "stop": 5.0}
+    monkeypatch.setattr(dm, "load_holdings", lambda *a, **k: [dict(row)])
+    monkeypatch.setattr(main, "load_names", lambda: {code: "测试股"})
+    monkeypatch.setattr(dm, "next_day_ex_notes", lambda codes, next_day: {code: "每 10 股派 1.00 元"})
+    out = main._attach_holdings(res, panel, 20240105)
+    assert out.holdings and out.holdings[0]["status"] == "ok"
+    assert out.holdings[0]["name"] == "测试股"
+    assert out.holdings[0]["ex_note"] == "每 10 股派 1.00 元"
+    monkeypatch.setattr(dm, "load_holdings", lambda *a, **k: [])
+    assert main._attach_holdings(res, panel, 20240105) is res  # 没有持仓记录时原样返回
+    monkeypatch.setattr(dm, "load_holdings", lambda *a, **k: [dict(row)])
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ve, "evaluate_holdings", boom)
+    assert main._attach_holdings(res, panel, 20240105) is res  # 持仓提醒失败不影响推送
+
+
 def test_backtest_refuses_when_memory_estimate_exceeds_limit(paths, monkeypatch, capsys):
-    """内存估算超过 480MB 时拒绝运行（不加载面板）。"""
+    """内存估算超过 ``MAX_BT_MEM_MB``（默认 800MB）时拒绝运行（不加载面板）。"""
     loaded: list = []
     monkeypatch.setattr(dm, "_load_meta", lambda: pd.DataFrame({"code": np.arange(10000)}))
     monkeypatch.setattr(main, "_trading_days_between", lambda start, end: 1250)
@@ -357,7 +382,7 @@ def test_backtest_refuses_when_memory_estimate_exceeds_limit(paths, monkeypatch,
 
 
 def test_backtest_memory_estimate_matches_design_budget():
-    """§3.8：1,250 根 × 3,400 只的估算应低于 480MB 上限且高于 300MB。"""
+    """§3.8：1,250 根 × 3,400 只的估算应低于 ``MAX_BT_MEM_MB`` 上限且高于 300MB。"""
     estimate = main.estimate_backtest_mb(3400, 1250)
     assert 300.0 < estimate < float(config.BACKTEST.MAX_BT_MEM_MB)
 

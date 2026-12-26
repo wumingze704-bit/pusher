@@ -192,8 +192,39 @@ def load_names() -> dict[int, str]:
     return {int(code): str(name) for code, name in zip(meta["code"], meta["name"])}
 
 
+def _attach_holdings(res, panel, next_day: int):
+    """T19：把持仓提醒挂到扫描结果上（``data/holdings.csv`` → ``ve.evaluate_holdings`` → 次日除权）。
+
+    没有持仓记录时原样返回；任何一步失败只记日志，不影响每日推送。
+    """
+    try:
+        rows = dm.load_holdings()
+    except Exception as exc:  # noqa: BLE001 - 持仓表只影响提醒
+        logger.warning("读取持仓表失败：%s", str(exc)[:160])
+        return res
+    if not rows:
+        return res
+    try:
+        rows = ve.evaluate_holdings(panel, rows, config.BACKTEST, config.STRATEGY, names=load_names())
+    except Exception as exc:  # noqa: BLE001 - 持仓提醒失败不阻塞推送
+        logger.exception("持仓提醒计算失败：%s", exc)
+        return res
+    codes = [int(row["code"]) for row in rows if str(row.get("status") or "") == "ok"]
+    if codes and int(next_day) > 0:
+        try:
+            notes = dm.next_day_ex_notes(codes, int(next_day))
+        except Exception as exc:  # noqa: BLE001 - 除权查询失败只提示
+            logger.warning("持仓的次日除权检查失败：%s", str(exc)[:160])
+            notes = {}
+        for row in rows:
+            note = notes.get(int(row["code"]))
+            if note:
+                row["ex_note"] = note
+    return replace(res, holdings=rows)
+
+
 def run_scan(today: int):
-    """实盘扫描：加载面板 → ``vcp_engine.scan``（已启用的策略逐个分节）→ 次日除权检查（§6.2）。"""
+    """实盘扫描：加载面板 → ``vcp_engine.scan``（已启用的策略逐个分节）→ 次日除权检查（§6.2）→ 持仓提醒（T19）。"""
     panel = dm.load_panel(n_bars=int(config.STRATEGY.LIVE_LOAD_BARS), end_date=int(today))
     if int(panel.dates[-1]) != int(today):
         raise dm.DataIntegrityError(f"面板最新交易日 {int(panel.dates[-1])} 不是今天 {int(today)}")
@@ -210,7 +241,7 @@ def run_scan(today: int):
     except Exception as exc:  # noqa: BLE001 - 除权检查失败不阻塞推送
         logger.exception("次日除权检查失败：%s", exc)
         res = replace(res, next_date=next_day)
-    return res
+    return _attach_holdings(res, panel, next_day)
 
 
 def _record_push(today: int, digest: str) -> None:
@@ -571,6 +602,38 @@ def cmd_notify_test(args) -> int:
 # ---------------------------------------------------------------------------
 
 
+def cmd_holdings(args) -> int:
+    """T19：打印当前持仓与离场提醒（读 ``data/holdings.csv``，不推送）。"""
+    del args
+    try:
+        rows = dm.load_holdings()
+        if not rows:
+            print(f"没有持仓记录（{config.PATHS.holdings_file} 不存在或为空）")
+            return EXIT_OK
+        panel = dm.load_panel(n_bars=int(config.STRATEGY.LIVE_LOAD_BARS))
+        rows = ve.evaluate_holdings(panel, rows, config.BACKTEST, config.STRATEGY, names=load_names())
+        last_day = int(panel.dates[-1])
+        try:
+            next_day = int(dm.get_calendar().next_open(last_day))
+        except Exception as exc:  # noqa: BLE001 - 日历不可用时不查除权
+            logger.warning("读取交易日历失败，跳过持仓的次日除权检查：%s", str(exc)[:160])
+            next_day = 0
+        codes = [int(row["code"]) for row in rows if str(row.get("status") or "") == "ok"]
+        if codes and next_day > 0:
+            notes = dm.next_day_ex_notes(codes, next_day)
+            for row in rows:
+                note = notes.get(int(row["code"]))
+                if note:
+                    row["ex_note"] = note
+        print(f"（面板最后交易日 {last_day}）")
+        print(nt.format_holdings(rows))
+        return EXIT_OK
+    except Exception as exc:  # noqa: BLE001 - 全局异常告警
+        logger.exception("holdings 失败")
+        nt.send_alert("holdings", exc)
+        return EXIT_ERROR
+
+
 def cmd_strategy_list(args) -> int:
     """列出已注册的策略、验证状态、是否启用（STRATEGIES §7）。"""
     del args
@@ -664,6 +727,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_list = sub.add_parser("strategy-list", help="列出已注册的策略、验证状态、是否启用")
     p_list.set_defaults(func=cmd_strategy_list)
+
+    p_hold = sub.add_parser("holdings", help="打印当前持仓与离场提醒（data/holdings.csv，T19）")
+    p_hold.set_defaults(func=cmd_holdings)
 
     p_val = sub.add_parser("strategy-validate", help="按 STRATEGIES §6 验证策略并更新状态")
     p_val.add_argument("name", help="策略名或 all")

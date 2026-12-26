@@ -624,7 +624,7 @@ def _format_daily_sections(rep, res, sections) -> tuple[str, str]:
             total += len(shown)
         lines.append("")
     summary = _short_summary(f"策略 {_fmt_hhmmss(date)} 候选{total}只")
-    return summary, _assemble(lines, [], [_DISCIPLINE])
+    return summary, _assemble(lines, [], [*_holdings_tail(res), _DISCIPLINE])
 
 
 def format_daily(rep, res) -> tuple[str, str]:
@@ -645,7 +645,7 @@ def format_daily(rep, res) -> tuple[str, str]:
     level = _level_of(regime)
     candidates = list(getattr(res, "candidates", None) or [])
     header = _fmt_header(rep, res, level)
-    tail = [_DISCIPLINE]
+    tail = [*_holdings_tail(res), _DISCIPLINE]
     if not candidates:
         rejects = list(getattr(res, "rejects", None) or [])
         prefix = [f"## 空仓观望 · {_fmt_day(date)}", "", *header, "", "### 未通过 VCP 判定的前 3 名", ""]
@@ -663,6 +663,102 @@ def format_daily(rep, res) -> tuple[str, str]:
     summary_prefix = {"正常": "", "减半": "减半 ", "暂停": "暂停 "}[level]
     summary = _short_summary(f"{summary_prefix}VCP {_fmt_hhmmss(date)} 候选{len(candidates)}只")
     return summary, _assemble(prefix, compact_block, tail)
+
+
+HOLDINGS_TITLE = "### 持仓（holdings.csv）"
+
+
+def _holding_ma_detail(row: dict) -> str:
+    """收盘价与均线的关系（T19：「是否收盘跌破 MA20 或 MA10」）。"""
+    bits = []
+    close = _as_float(row.get("last_close"))
+    for flag_key, value_key, window_key, fallback in (
+        ("below_ma20", "trail_ma_value", "trail_ma", 20),
+        ("below_ma10", "tight_ma_value", "tight_ma", 10),
+    ):
+        if not bool(row.get(flag_key)):
+            continue
+        value = _as_float(row.get(value_key))
+        window = int(row.get(window_key) or fallback)
+        if close is not None and value is not None:
+            bits.append(f"收盘 {close:.2f} 低于 MA{window} {value:.2f}")
+        else:
+            bits.append(f"收盘跌破 MA{window}")
+    if not bits:
+        return ""
+    return "；".join(bits) + " → 次日开盘卖出"
+
+
+def _holding_line(row: dict) -> list[str]:
+    """一条持仓提醒（T19）：止损价、保本上移、均线、时间止损、次日开盘卖出、次日除权。"""
+    code = int(row.get("code") or 0)
+    name = str(row.get("name") or "").strip()
+    head = f"- **{code:06d} {name}**" if name else f"- **{code:06d}**"
+    head += f" · {int(row.get('shares') or 0)} 股 · 成本 {float(row.get('entry_price') or 0.0):.2f}"
+    if int(row.get("entry_date") or 0):
+        head += f" · 入场 {_fmt_day(int(row['entry_date']))}"
+    lines = [head]
+    notes = [str(note) for note in (row.get("notes") or []) if note]
+    status = str(row.get("status") or "ok")
+    if status != "ok":
+        lines.append(f"  - 状态：{status}")
+        return lines + [f"  - {note}" for note in notes]
+    stop = float(row.get("stop") or 0.0)
+    stop0 = float(row.get("stop0") or 0.0)
+    stop_text = f"  - 止损 ≤ **{stop:.2f}**"
+    if bool(row.get("breakeven_moved")):
+        stop_text += f"（已上移保本，原 {stop0:.2f}）"
+    take_profit = float(row.get("take_profit") or 0.0)
+    if take_profit > 0.0:
+        stop_text += f" · 止盈 ≥ {take_profit:.2f}"
+    lines.append(stop_text)
+    ma_bits = []
+    if int(row.get("trail_ma") or 0):
+        ma_bits.append(f"MA{int(row['trail_ma'])}")
+    if bool(row.get("tightened")) and int(row.get("tight_ma") or 0):
+        ma_bits.append(f"已改用 MA{int(row['tight_ma'])}")
+    if ma_bits:
+        lines.append("  - 均线离场：" + "，".join(ma_bits))
+    ma_detail = _holding_ma_detail(row)
+    if ma_detail:
+        lines.append(f"  - {ma_detail}")
+    pending = str(row.get("pending") or "")
+    if pending:
+        lines.append(f"  - ⛔ **次日开盘卖出**（{pending}）")
+    elif int(row.get("exit_date") or 0):
+        lines.append(
+            f"  - ⚠ 按规则应已于 {_fmt_day(int(row['exit_date']))} 以 "
+            f"{float(row.get('exit_price') or 0.0):.2f} 离场（{row.get('exit_reason') or '-'}），请核对是否已卖出"
+        )
+    due = int(row.get("time_stop_due") or 0)
+    if due:
+        left = int(row.get("time_stop_days_left") or 0)
+        tail = "（今日到期）" if left <= 0 else f"（还剩 {left} 个交易日）"
+        lines.append(f"  - 时间止损：{_fmt_day(due)} 开盘卖出{tail}")
+    if bool(row.get("is_st")):
+        lines.append("  - ⚠ 已被 ST：次日开盘卖出")
+    ex_note = str(row.get("ex_note") or "").strip()
+    if ex_note:
+        lines.append(f"  - ⚠ 次日除权：{ex_note}")
+    lines += [f"  - {note}" for note in notes]
+    return lines
+
+
+def format_holdings(rows) -> str:
+    """T19 持仓提醒段落；没有持仓时返回空字符串（日报版式与既有 golden 文件逐字一致）。"""
+    items = [row for row in (rows or []) if row]
+    if not items:
+        return ""
+    lines = [HOLDINGS_TITLE, ""]
+    for row in items:
+        lines += _holding_line(row)
+    return "\n".join(lines)
+
+
+def _holdings_tail(res) -> list[str]:
+    """把 T19 的持仓段落放到报告的尾部（离场纪律之前）；没有持仓时为空。"""
+    text = format_holdings(getattr(res, "holdings", None) or [])
+    return (text.split("\n") + [""]) if text else []
 
 
 def format_correction(rep, res, reason: str) -> tuple[str, str]:

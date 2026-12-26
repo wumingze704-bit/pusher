@@ -12,11 +12,13 @@
 
 from __future__ import annotations
 
+import heapq
 import logging
 import math
 from collections import Counter
 import dataclasses
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -505,6 +507,7 @@ class ScanResult:
     ``next_date`` 由调用方（main.py / ``annotate_next_day_ex``）填写：``vcp_engine`` 不做 I/O，
     ``scan`` 不读交易日历，这里固定为 0。``sections`` 是每个已启用策略的分节（§2.6）；
     只启用 VCP 时顶层字段与分节完全相同（保持既有推送格式）。
+    ``holdings`` 是 T19 的持仓提醒（由 main.py 用 ``evaluate_holdings`` 计算后填入，空列表表示没有持仓）。
     """
 
     date: int
@@ -515,6 +518,7 @@ class ScanResult:
     compact_list: list
     rejects: list
     sections: list[ScanSection] = field(default_factory=list)
+    holdings: list = field(default_factory=list)
 
 
 def _breadth_row(f: Features, t: int) -> float:
@@ -1208,27 +1212,42 @@ def _shadow_trades(
     s_from: int,
     s_to: int,
     strategy=None,
+    capacity: int | None = None,
 ) -> list[dict]:
     """§4.9 影子交易：第一阶段全部信号（不经闸门、不受资金约束），s+1 日按 §4.10 成交模型触发。
 
     ``strategy`` 缺省为 VCP（用 ``sp`` 作参数）；其他策略的影子交易用它自己的 ``prefilter`` /
     ``detect`` / ``plan``，闸门的健康度规则因此按策略分别计算（STRATEGIES §3.3）。
+
+    **同时持仓名额上限**（2026-12-26）：影子交易同时占用的名额不超过 ``capacity``（默认
+    ``rp.MAX_POSITIONS``），同一信号日按评分取前列，名额的占用规则与组合回测一致
+    （入场日 ``d`` 到离场日 ``exit_idx`` 都占用名额）。资金约束仍然不设。
+    这样「影子回撤 ≥ 7R ≈ 1.5% 风险下账户回撤 10%」的对应关系才对高信号策略成立
+    （否则一天几十上百笔独立影子交易会把 R 累计放大到上千 R，闸门永远「暂停」）。
+    ``capacity <= 0`` 表示不限制（旧行为，供对照）。
     """
     dates = np.asarray(panel.dates)
     T = int(dates.size)
     strat = get_strategy("vcp", params=sp) if strategy is None else strategy
     mask = np.asarray(strat.prefilter(f, panel))
     capital = float(bp.SHADOW_CAPITAL)
-    out: list[dict] = []
+    cap = int(rp.MAX_POSITIONS if capacity is None else capacity)
+    candidates: list[tuple[int, float, int, dict]] = []  # (entry_idx, -score, code, trade)
     for s in range(max(int(s_from), 0), min(int(s_to), T - 1) + 1):
         rows = np.flatnonzero(mask[s])
         if rows.size == 0:
             continue
+        picked: list[tuple[int, object]] = []
         for j in rows:
             jj = int(j)
             setup = strat.detect(panel, f, jj, s)
             if setup is None:
                 continue
+            picked.append((jj, setup))
+        if not picked:
+            continue
+        scores = _day_scores(strat, picked, f, s)
+        for (jj, setup), score in zip(picked, scores):
             plan = strat.plan(setup, panel, f, jj, s, rp, bp, capital, 1.0)
             if isinstance(plan, Reject):
                 continue
@@ -1242,19 +1261,33 @@ def _shadow_trades(
             res = simulate_exit(panel, jj, s, view, bp, sp)
             if res is None:
                 continue
-            out.append(
-                {
-                    "code": int(np.asarray(panel.codes)[jj]),
-                    "signal_idx": s,
-                    "entry_idx": int(res.entry_idx),
-                    "exit_idx": int(res.exit_idx),
-                    "known5_idx": int(min(res.exit_idx, res.entry_idx + int(sp.FAIL_DAYS))),
-                    "r": float(res.r_multiple),
-                    "reason": res.reason,
-                    "stopped5": bool(res.stopped_within_5),
-                    "shares": int(shares),
-                }
-            )
+            trade = {
+                "code": int(np.asarray(panel.codes)[jj]),
+                "signal_idx": s,
+                "entry_idx": int(res.entry_idx),
+                "exit_idx": int(res.exit_idx),
+                "known5_idx": int(min(res.exit_idx, res.entry_idx + int(sp.FAIL_DAYS))),
+                "r": float(res.r_multiple),
+                "reason": res.reason,
+                "stopped5": bool(res.stopped_within_5),
+                "shares": int(shares),
+            }
+            candidates.append((int(res.entry_idx), -float(score), int(trade["code"]), trade))
+    if cap <= 0:
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [item[3] for item in candidates]
+    # 名额占用：入场日 d 到离场日 exit_idx 都占用一个名额（与组合回测的 slots 口径一致）
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    out: list[dict] = []
+    exits: list[int] = []  # 已选中交易中仍占用名额的离场日（最小堆）
+    for entry_idx, _neg_score, _code, trade in candidates:
+        while exits and exits[0] < entry_idx:
+            heapq.heappop(exits)
+        if len(exits) >= cap:
+            continue
+        heapq.heappush(exits, int(trade["exit_idx"]))
+        out.append(trade)
+    out.sort(key=lambda item: (int(item["entry_idx"]), int(item["code"])))
     return out
 
 
@@ -3097,4 +3130,187 @@ def robustness_md(result: dict) -> str:
     lines += ["", "## 已知偏差", ""]
     lines += [f"{i + 1}. {text}" for i, text in enumerate(_KNOWN_BIASES)]
     return "\n".join(lines) + "\n"
+
+# ---------------------------------------------------------------------------
+# T19 持仓跟踪与离场提醒（与 simulate_exit 共用 _step_position / _update_position）
+# ---------------------------------------------------------------------------
+
+
+def _holding_exit_spec(strategy: str | None, bp: BacktestParams) -> tuple[ExitSpec, str]:
+    """持仓对应的离场规格：已注册策略用它自己的 ``exit_spec``，否则用 VCP 默认规格并给出提示。"""
+    name = str(strategy or "vcp")
+    if is_registered(name):
+        return get_strategy(name).exit_spec(bp), ""
+    return default_exit(bp), f"未知策略 {name}，按 VCP 的离场规格计算"
+
+
+def _actual_price_view(panel, j: int):
+    """第 ``j`` 只股票的**实际（不复权）价**单股票视图：``P^h / G``，字段名与 ``Panel`` 相同。
+
+    这样 ``_step_position`` / ``_update_position`` 可以直接复用，比较的都是使用者挂单时看到的价格。
+    """
+    dates = np.asarray(panel.dates)
+    T = int(dates.size)
+    g = np.asarray(panel.g)[:, j].astype(np.float64)
+    g = np.where(g > 0.0, g, 1.0)
+
+    def price(name: str) -> np.ndarray:
+        arr = np.asarray(getattr(panel, name))[:, j].astype(np.float64) / g
+        return np.ascontiguousarray(arr[:, None].astype(np.float32))
+
+    def raw(name: str, dtype) -> np.ndarray:
+        return np.ascontiguousarray(np.asarray(getattr(panel, name))[:, j].astype(dtype)[:, None])
+
+    return SimpleNamespace(
+        dates=dates,
+        codes=np.asarray([int(np.asarray(panel.codes)[j])]),
+        open=price("open"),
+        high=price("high"),
+        low=price("low"),
+        close=price("close"),
+        volume=raw("volume", np.float32),
+        amount=raw("amount", np.float32),
+        g=np.ones((T, 1), dtype=np.float64),
+        close_raw=raw("close_raw", np.int32),
+        preclose_raw=raw("preclose_raw", np.int32),
+        lim=raw("lim", np.uint8),
+        traded=raw("traded", bool),
+        is_st=raw("is_st", bool),
+    )
+
+
+def _holding_base(row: dict, names: dict) -> dict:
+    """持仓字典的基础字段（返回值里始终带这些键，便于推送渲染）。"""
+    code = int(row.get("code", 0) or 0)
+    return {
+        "code": code,
+        "name": str(names.get(code, "") or ""),
+        "shares": int(row.get("shares", 0) or 0),
+        "entry_price": float(row.get("entry_price", 0.0) or 0.0),
+        "entry_date": int(row.get("entry_date", 0) or 0),
+        "stop": float(row.get("stop", 0.0) or 0.0),
+        "stop0": float(row.get("stop", 0.0) or 0.0),
+        "take_profit": float(row.get("take_profit", 0.0) or 0.0),
+        "strategy": str(row.get("strategy") or "vcp"),
+        "status": "",
+        "notes": [],
+    }
+
+
+def evaluate_holdings(
+    panel,
+    holdings,
+    bp: BacktestParams,
+    sp: StrategyParams,
+    names: dict | None = None,
+    today_idx: int | None = None,
+) -> list[dict]:
+    """T19：持仓的离场提醒（与 ``simulate_exit`` 共用 ``_step_position`` / ``_update_position``）。
+
+    逐行读 ``holdings``（``code / shares / entry_price / entry_date / stop``，可选 ``take_profit`` /
+    ``strategy``），把该股票的价格换算成实际（不复权）价，从入场日起按该策略的 ``ExitSpec`` 逐日推进到
+    ``today_idx``（默认面板最后一天），返回每行一个字典：当前止损价 ``stop``（含保本上移）、
+    ``breakeven_moved``、``tightened``、``take_profit``、最后一天 ``last_date`` / ``last_close``、
+    ``below_ma20`` / ``below_ma10``、时间止损到期日 ``time_stop_due``、次日开盘卖出的原因 ``pending``、
+    ``should_sell``，以及按规则「应已离场」时的 ``exit_date`` / ``exit_price`` / ``exit_reason``。
+    代码不在面板、入场日不在交易日里等情况写进 ``status``，不会抛异常。
+    """
+    dates = np.asarray(panel.dates)
+    codes = np.asarray(panel.codes)
+    T = int(dates.size)
+    if T == 0:
+        return []
+    code_to_j = {int(c): idx for idx, c in enumerate(codes)}
+    name_map = names or {}
+    t_today = T - 1 if today_idx is None else min(int(today_idx), T - 1)
+    out: list[dict] = []
+    for row in holdings or []:
+        rec = _holding_base(row, name_map)
+        j = code_to_j.get(rec["code"])
+        if j is None:
+            rec["status"] = "代码不在面板中"
+            out.append(rec)
+            continue
+        entry_idx = int(np.searchsorted(dates, rec["entry_date"]))
+        if entry_idx >= T or int(dates[entry_idx]) != rec["entry_date"]:
+            rec["status"] = "入场日不在面板的交易日中"
+            out.append(rec)
+            continue
+        if entry_idx > t_today:
+            rec["status"] = "入场日晚于面板最后一天"
+            out.append(rec)
+            continue
+        if rec["entry_price"] <= 0.0 or rec["stop"] <= 0.0:
+            rec["status"] = "买入价或止损价缺失"
+            out.append(rec)
+            continue
+        spec, warn = _holding_exit_spec(rec["strategy"], bp)
+        if warn:
+            rec["notes"].append(warn)
+        view = _actual_price_view(panel, j)
+        shares = max(int(rec["shares"]), 100)
+        trail_ma = int(spec.trail_ma) if spec.trail_ma else 0
+        tight_ma = int(spec.tight_ma) if spec.tight_ma else 0
+        ma_trail, ma_tight = _ma_arrays(view.close[:, 0], spec)
+        plan_view = _PlanView(
+            0.0, rec["entry_price"], rec["stop"], shares, spec, rec["take_profit"], ENTRY_BREAK_ABOVE, rec["strategy"]
+        )
+        pos = _Position(
+            j=0,
+            code=rec["code"],
+            t_signal=entry_idx,
+            entry_idx=entry_idx,
+            entry_date=rec["entry_date"],
+            signal_date=int(dates[entry_idx]),
+            entry_price=rec["entry_price"],
+            shares=shares,
+            stop0=rec["stop"],
+            stop=rec["stop"],
+            scale=1.0,
+            buy_limit=rec["entry_price"],
+            spec=spec,
+            take_profit=_initial_take_profit(spec, plan_view, rec["entry_price"]),
+            time_stop_due=(entry_idx + int(spec.time_stop_days)) if spec.time_stop_days is not None else -1,
+            strategy=rec["strategy"],
+        )
+        _update_position(view, pos, entry_idx, bp, ma_trail, ma_tight, spec)
+        hit: tuple[int, float, str] | None = None
+        for x in range(entry_idx + 1, t_today + 1):
+            step = _step_position(view, pos, x, bp)
+            if step is not None:
+                hit = (x, float(step[0]), str(step[1]))
+                break
+            _update_position(view, pos, x, bp, ma_trail, ma_tight, spec)
+        last_close = float(view.close[t_today, 0])
+        trail_val = float(ma_trail[t_today]) if trail_ma else float("nan")
+        tight_val = float(ma_tight[t_today]) if tight_ma else float("nan")
+        due_idx = int(pos.time_stop_due)
+        rec.update(
+            {
+                "status": "ok",
+                "stop": float(pos.stop),
+                "breakeven_moved": bool(float(pos.stop) > float(rec["stop0"]) + 1e-9),
+                "tightened": bool(pos.tightened),
+                "take_profit": float(pos.take_profit),
+                "trail_ma": trail_ma,
+                "tight_ma": tight_ma,
+                "trail_ma_value": trail_val,
+                "tight_ma_value": tight_val,
+                "last_date": int(dates[t_today]),
+                "last_close": last_close,
+                "below_ma20": bool(math.isfinite(trail_val) and last_close < trail_val),
+                "below_ma10": bool(math.isfinite(tight_val) and last_close < tight_val),
+                "is_st": bool(np.asarray(view.is_st)[t_today, 0]),
+                "time_stop_due": int(dates[due_idx]) if due_idx >= 0 else 0,
+                "time_stop_days_left": int(due_idx - t_today) if due_idx >= 0 else -1,
+                "pending": str(pos.pending),
+                "should_sell": bool(hit is not None or pos.pending),
+                "exit_date": int(dates[hit[0]]) if hit is not None else 0,
+                "exit_price": float(hit[1]) if hit is not None else 0.0,
+                "exit_reason": str(hit[2]) if hit is not None else "",
+                "ex_note": str(row.get("ex_note") or ""),
+            }
+        )
+        out.append(rec)
+    return out
 

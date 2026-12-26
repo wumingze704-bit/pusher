@@ -4,41 +4,11 @@
   "start": 20211103,
   "end": 20261227,
   "exit_code": 0,
-  "seconds": 20.0,
+  "seconds": 30.2,
   "summary": {
-    "exposure": 0.2224,
-    "payoff_ratio": 1.282737461733322,
-    "n_trades": 37,
-    "n_days": 1250,
-    "fee_to_pnl_ratio": 0.18258665590558326,
-    "avg_hold_days": 10.72972972972973,
-    "total_pnl": -2435.333973647548,
-    "max_consec_losses": 9,
-    "skipped_total": 30,
-    "avg_win_pct": 0.06299560161079142,
-    "avg_loss_pct": -0.04911028444251365,
-    "exit_reasons": {
-      "跌破MA20": 25,
-      "止损": 8,
-      "跌破MA10": 4
-    },
-    "signal_stats": {
-      "n": 60,
-      "win_rate": 0.25,
-      "expectancy_r": -0.2858175485654325,
-      "profit_factor": 0.3792400652179592
-    },
-    "regime": {
-      "days": {
-        "正常": 1250,
-        "减半": 0,
-        "暂停": 0
-      },
-      "rules": {},
-      "n_rule_keys": 0
-    },
-    "win_rate": 0.24324324324324326,
-    "profit_factor": 0.4146601088791877,
+    "initial_capital": 20000.0,
+    "start": 20211103,
+    "max_drawdown": 0.1365620701207264,
     "zero_share": {
       "n_signals": 1,
       "ratio_of_signals": 0.005780346820809248,
@@ -63,23 +33,53 @@
         "profit_factor": 0.38304309478174353
       }
     },
-    "end": 20261225,
-    "n_signals_filled": 60,
-    "start": 20211103,
-    "annual_return": -0.0258367183805307,
-    "total_return": -0.12176669868237766,
+    "profit_factor": 0.4146601088791877,
+    "n_signals": 173,
+    "expectancy_r": -0.28558125087954883,
     "total_fees": 444.65948626156165,
+    "signal_stats": {
+      "n": 60,
+      "win_rate": 0.25,
+      "expectancy_r": -0.2858175485654325,
+      "profit_factor": 0.3792400652179592
+    },
+    "exposure": 0.2224,
+    "regime": {
+      "days": {
+        "正常": 1250,
+        "减半": 0,
+        "暂停": 0
+      },
+      "rules": {},
+      "n_rule_keys": 0
+    },
+    "total_pnl": -2435.333973647548,
+    "exit_reasons": {
+      "跌破MA20": 25,
+      "止损": 8,
+      "跌破MA10": 4
+    },
+    "avg_win_pct": 0.06299560161079142,
+    "final_equity": 17564.666026352446,
+    "payoff_ratio": 1.282737461733322,
+    "annual_return": -0.0258367183805307,
+    "avg_hold_days": 10.72972972972973,
+    "fee_to_pnl_ratio": 0.18258665590558326,
+    "n_trades": 37,
+    "avg_loss_pct": -0.04911028444251365,
+    "max_consec_losses": 9,
+    "skipped_total": 30,
     "skipped": {
       "参考股数为0": 1,
       "现金不足": 0,
       "持仓已满": 29,
       "闸门暂停": 0
     },
-    "final_equity": 17564.666026352446,
-    "max_drawdown": 0.1365620701207264,
-    "n_signals": 173,
-    "initial_capital": 20000.0,
-    "expectancy_r": -0.28558125087954883
+    "end": 20261225,
+    "total_return": -0.12176669868237766,
+    "n_signals_filled": 60,
+    "n_days": 1250,
+    "win_rate": 0.24324324324324326
   },
   "audit": {
     "ok": true,
@@ -91,5 +91,5 @@
       "r6_sampled"
     ]
   },
-  "report_dir": "bt_20261226_111516"
+  "report_dir": "bt_20261226_224227"
 }

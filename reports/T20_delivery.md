@@ -1,4 +1,4 @@
-# T20 交付说明：替代策略库与策略切换（STRATEGIES）
+﻿# T20 交付说明：替代策略库与策略切换（STRATEGIES）
 
 > 依据 `docs/STRATEGIES.md` §9 的 X1–X12 执行；全部离线测试通过（本地 687 passed / 9 deselected；
 > 东京服务器测试副本 686 passed，Linux 环境）。X12 的验证在服务器测试副本 `/opt/vcp_strategies`
@@ -110,3 +110,28 @@ python main.py backtest --start 20211103 --end 20261226 --strategy vcp,box_break
 - 15 次全区间回测（7 策略 × 闸门开/关 + `--strategy all`）全部通过 `audit_trades`；VCP 仍是 33 笔 / 期望 R −0.35 / 最大回撤 17.4%，
   与 `reports/robustness_live.md` 的基线（33 笔 / −0.36 / 17.5%）一致，说明修复没有改变既有策略的行为。
 - 结论未变：**✅ 0 / 🟡 0 / ❌ 7**，`config.ACTIVE_STRATEGIES` 保持 `("vcp",)`；没有按回测结果调整任何参数。
+
+## 7. 第四轮：预算、T19 与影子名额上限（2026-12-26，项目所有者确认）
+
+| 项 | 变更 | 证据 |
+| --- | --- | --- |
+| 内存预算 | `config.BACKTEST.MAX_BT_MEM_MB` 480 → **800** | T14 稳健性实测峰值 521–532MB；`test_config` / `test_main` 跟着改断言 |
+| T19 持仓提醒 | `data/holdings.csv`、`dm.load_holdings` / `write_holdings_template` / `next_day_ex_notes`、`ve.evaluate_holdings`、`nt.format_holdings`、`main.py holdings`、`ScanResult.holdings` | `tests/test_holdings.py` 21 passed；DESIGN-SPEC §4.15；`docs/TASKS.md` T19 |
+| 闸门健康度 | 影子交易**同时持仓名额上限 `MAX_POSITIONS`**（同一信号日按评分取前列，占用口径与组合回测一致） | `ve._shadow_trades(..., capacity=None)` 默认 `rp.MAX_POSITIONS`；`test_shadow_trades_respect_position_capacity`；DESIGN-SPEC §4.9、STRATEGIES §3.3 |
+| live 测试 | 只走联网路径，**不影响回测/验证结果** | 离线用例覆盖全部计算；本轮未重跑 live |
+
+影响（同一段区间、同一批参数，只改影子名额上限）：
+
+| 策略 | 交易（前 → 后） | 期望 R（前 → 后） | 最大回撤（前 → 后） |
+| --- | --- | --- | --- |
+| vcp | 33 → 50 | −0.35 → −0.23 | 17.4% → 23.6% |
+| fb_relay | 40 → 53 | −0.39 → −0.35 | 22.9% → 23.3% |
+| zt_pullback | 5 → 66 | −0.78 → −0.30 | 2.7% → 21.5% |
+| momentum_pullback | 4 → 74 | −0.03 → −0.15 | 0.7% → 19.7% |
+| box_breakout | 33 → 33 | −0.28 → −0.28 | 11.1% → 11.1% |
+| panic_rebound | 15 → 45 | **+0.48 → −0.16** | 3.8% → 9.7% |
+| breakout20 | 0 → 11 | — → −0.89 | 0.0% → 7.5% |
+
+- 高信号策略不再被闸门"压死"；`panic_rebound` 之前的正期望被证明是小样本假象。
+- 验证的样本外笔数明显增加（VCP 10 → 23、`momentum_pullback` 0 → 47），但 7 个策略的样本内 / 样本外期望 R 仍全为负 → 仍 ✅0 / 🟡0 / ❌7。
+- 离线测试 **716 passed**；15 次全区间回测 + 7 次 `strategy-validate` + VCP `--robust` 全部重跑，结果写入 `docs/STRATEGY-BACKTEST.md`、`reports/robustness_live.md`、`reports/strategies/`。

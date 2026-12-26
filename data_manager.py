@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import csv
 import itertools
 import json
 import logging
@@ -3931,4 +3932,144 @@ def annotate_next_day_ex(res, next_day: int):
     ]
     return replace(res, next_date=next_day, candidates=updated, compact_list=compact)
 
+
+# ---------------------------------------------------------------------------
+# T19 持仓跟踪（data/holdings.csv，由使用者手动维护）
+# ---------------------------------------------------------------------------
+
+HOLDINGS_REQUIRED: tuple[str, ...] = ("code", "shares", "entry_price", "entry_date", "stop")
+HOLDINGS_COLUMNS: tuple[str, ...] = (*HOLDINGS_REQUIRED, "take_profit", "strategy")
+HOLDINGS_TEMPLATE: str = (
+    "# 持仓表（T19）：由使用者手动维护，每日报告的「持仓」区用它计算离场提醒。\n"
+    "# 列：code=6 位代码, shares=持股数, entry_price=买入价（元）, entry_date=买入日 yyyymmdd,\n"
+    "#     stop=止损价（元）, take_profit=止盈价（元，可空）, strategy=策略名（可空，默认 vcp）\n"
+    "# 以 # 开头的行和空行会被忽略；示例：\n"
+    "# 600519,100,1500.00,20261218,1440.00,1650.00,vcp\n"
+    "code,shares,entry_price,entry_date,stop,take_profit,strategy\n"
+)
+
+
+def _holdings_int(value) -> int | None:
+    """解析持仓表的整数字段（容忍空值与小数写法），失败返回 None。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return int(round(float(text)))
+    except ValueError:
+        return None
+
+
+def _holdings_float(value) -> float | None:
+    """解析持仓表的浮点字段，失败返回 None。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _parse_holding_row(row: dict) -> dict | None:
+    """校验并转换一行持仓；字段不合法返回 None（调用方记录警告）。"""
+    code = _holdings_int(row.get("code"))
+    shares = _holdings_int(row.get("shares"))
+    entry_price = _holdings_float(row.get("entry_price"))
+    entry_date = _holdings_int(row.get("entry_date"))
+    stop = _holdings_float(row.get("stop"))
+    if code is None or not 100000 <= code <= 999999:
+        return None
+    if shares is None or shares <= 0 or shares % 100 != 0:
+        return None
+    if entry_price is None or entry_price <= 0.0:
+        return None
+    if entry_date is None or not 19900101 <= entry_date <= 29991231:
+        return None
+    if stop is None or stop <= 0.0:
+        return None
+    take_profit = _holdings_float(row.get("take_profit")) or 0.0
+    strategy = str(row.get("strategy") or "vcp").strip() or "vcp"
+    return {
+        "code": int(code),
+        "shares": int(shares),
+        "entry_price": float(entry_price),
+        "entry_date": int(entry_date),
+        "stop": float(stop),
+        "take_profit": float(max(take_profit, 0.0)),
+        "strategy": strategy,
+    }
+
+
+def load_holdings(path: Path | str | None = None) -> list[dict]:
+    """读取 T19 的持仓表（默认 ``config.PATHS.holdings_file``）；文件不存在时返回空列表。
+
+    文件格式见 ``HOLDINGS_TEMPLATE``：表头需要 ``code, shares, entry_price, entry_date, stop``，
+    ``take_profit`` 与 ``strategy`` 可省略。空行与 ``#`` 开头的行被忽略；字段不合法的行跳过并记警告，
+    不会让每日流程失败。
+    """
+    file_path = Path(config.PATHS.holdings_file if path is None else path)
+    if not file_path.exists():
+        return []
+    rows: list[dict] = []
+    try:
+        with file_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            lines = [line for line in handle if line.strip() and not line.lstrip().startswith("#")]
+    except OSError as exc:
+        logger.warning("读取持仓表 %s 失败：%s", file_path.name, _short_error(exc))
+        return []
+    if not lines:
+        return []
+    reader = csv.DictReader(lines)
+    missing = [name for name in HOLDINGS_REQUIRED if name not in (reader.fieldnames or [])]
+    if missing:
+        logger.warning("持仓表 %s 缺少列 %s，已忽略", file_path.name, ",".join(missing))
+        return []
+    for raw in reader:
+        parsed = _parse_holding_row({key: (value or "") for key, value in raw.items() if key})
+        if parsed is None:
+            logger.warning("持仓表 %s 有一行字段不合法，已跳过：%s", file_path.name, dict(raw))
+            continue
+        rows.append(parsed)
+    return rows
+
+
+def write_holdings_template(path: Path | str | None = None) -> Path:
+    """写一份只有表头和注释的持仓表模板（已存在时不覆盖）；返回文件路径。"""
+    file_path = Path(config.PATHS.holdings_file if path is None else path)
+    if not file_path.exists():
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text(HOLDINGS_TEMPLATE, encoding="utf-8")
+    return file_path
+
+
+def next_day_ex_notes(codes, next_day: int) -> dict[int, str]:
+    """T19：持仓股的次日除权检查（best-effort，失败不抛异常）。
+
+    返回 ``{code: 说明}``：次日除权时给出「每 10 股派 X 元 / 送转 Y 股」；查询失败写「未能确认」；
+    次日没有除权的代码不出现在结果里。
+    """
+    out: dict[int, str] = {}
+    day = int(next_day or 0)
+    if day <= 0:
+        return out
+    years = [day // 10000, day // 10000 - _EX_YEARS_BACK]
+    for code in codes:
+        code_int = int(code)
+        try:
+            event = _ex_event_on(_dividend_rows(code_int, years), day)
+        except Exception as exc:  # noqa: BLE001 - 查询失败只提示，不中断主流程
+            logger.warning("查询 %06d 的除权数据失败：%s", code_int, _short_error(exc))
+            out[code_int] = "未能确认次日是否除权，请在 App 中核对"
+            continue
+        if event is None or (event[0] <= 0.0 and event[1] <= 0.0):
+            continue
+        cash, ratio = float(event[0]), float(event[1])
+        parts: list[str] = []
+        if cash > 0.0:
+            parts.append(f"每 10 股派 {cash * 10:.2f} 元")
+        if ratio > 0.0:
+            parts.append(f"每 10 股送转 {ratio * 10:.2f} 股")
+        out[code_int] = "；".join(parts)
+    return out
 

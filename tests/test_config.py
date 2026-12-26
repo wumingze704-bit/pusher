@@ -124,7 +124,7 @@ SPEC_DEFAULTS: dict[str, object] = {
     "BACKTEST.BOOTSTRAP_N": 2000,
     "BACKTEST.RANDOM_SEEDS": 20,
     "BACKTEST.SENS_PCT": 0.2,
-    "BACKTEST.MAX_BT_MEM_MB": 480.0,
+    "BACKTEST.MAX_BT_MEM_MB": 800.0,
     "BACKTEST.FEE_SCHEDULE": {
         "stamp": ((0, 0.001), (20230828, 0.0005)),
         "transfer": ((0, 0.00002), (20220429, 0.00001)),
