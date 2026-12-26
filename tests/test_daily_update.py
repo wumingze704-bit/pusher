@@ -227,7 +227,7 @@ def test_daily_update_appends_one_day_and_is_idempotent(env, monkeypatch):
     use_snapshot(monkeypatch, today_snapshot())
     source = use_bs(monkeypatch, {})
 
-    report = dm.daily_update(TODAY)
+    report = dm.daily_update(TODAY, source="em")
 
     assert report.date == TODAY and report.source == "em"
     assert report.rows_added == 3 and report.n_stocks == 3
@@ -236,7 +236,7 @@ def test_daily_update_appends_one_day_and_is_idempotent(env, monkeypatch):
     assert source.calls == []  # 没有缺口 → 不调用 BaoStock
     assert dm.load_state()["last_update_date"] == TODAY
 
-    again = dm.daily_update(TODAY)
+    again = dm.daily_update(TODAY, source="em")
     assert again.rows_added == 0 and again.n_stocks == 3
     assert again.warnings and "已更新" in again.warnings[0]
     assert len(daily_frame()) == 16 * 3 + 3
@@ -246,10 +246,10 @@ def test_daily_update_force_rerun_keeps_single_row_per_key(env, monkeypatch):
     """``force=True`` 重跑同一天：按主键覆盖，不产生重复行。"""
     write_base_db()
     use_snapshot(monkeypatch, today_snapshot(close=11.65))
-    dm.daily_update(TODAY)
+    dm.daily_update(TODAY, source="em")
     use_snapshot(monkeypatch, today_snapshot(close=11.70, volume=25000.0))
 
-    report = dm.daily_update(TODAY, force=True)
+    report = dm.daily_update(TODAY, source="em", force=True)
 
     frame = daily_frame()
     assert report.rows_added == 3
@@ -282,7 +282,7 @@ def test_daily_update_backfills_market_gap_then_appends_today(env, monkeypatch):
     gap_days = [int(day) for day in DAYS[13:16]]
     source = use_bs(monkeypatch, {code: make_rows(code, gap_days, start_price_c=1130) for code in CODES})
 
-    report = dm.daily_update(TODAY)
+    report = dm.daily_update(TODAY, source="em")
 
     assert report.repaired == CODES
     assert report.ex_events == []  # 回补后再做除权检测（回补的价格与快照 preclose 连续）
@@ -298,7 +298,7 @@ def test_daily_update_refills_single_stock_gap(env, monkeypatch):
     use_snapshot(monkeypatch, today_snapshot())
     source = use_bs(monkeypatch, {600002: make_rows(600002, [PREV], start_price_c=1150)})
 
-    report = dm.daily_update(TODAY)
+    report = dm.daily_update(TODAY, source="em")
 
     assert report.resumed == [600002] and report.repaired == []
     assert [call[0] for call in source.calls] == [600002]  # 只对该股票调用回补
@@ -314,7 +314,7 @@ def test_daily_update_ignores_suspended_stock_without_filling(env, monkeypatch):
     use_snapshot(monkeypatch, today_snapshot())
     source = use_bs(monkeypatch, {600002: []})
 
-    report = dm.daily_update(TODAY)
+    report = dm.daily_update(TODAY, source="em")
 
     assert report.resumed == [] and report.repaired == []
     gap_calls = [call for call in source.calls if call[2] == dm._fmt_date(PREV) and call[3] == dm._fmt_date(PREV)]
@@ -338,7 +338,7 @@ def test_daily_update_detects_ex_event_and_panel_stays_continuous(env, monkeypat
     use_snapshot(monkeypatch, rows)
     use_bs(monkeypatch, {})
 
-    report = dm.daily_update(TODAY)
+    report = dm.daily_update(TODAY, source="em")
 
     assert len(report.ex_events) == 1
     assert report.ex_events[0][0] == 600000 and report.ex_events[0][1] == pytest.approx(2.0, abs=1e-6)
@@ -359,7 +359,7 @@ def test_daily_update_ratio_out_of_range_goes_to_pending_verify(env, monkeypatch
     use_snapshot(monkeypatch, rows)
     source = use_bs(monkeypatch, {600000: make_rows(600000, DAYS, start_price_c=1100)})
 
-    report = dm.daily_update(TODAY)
+    report = dm.daily_update(TODAY, source="em")
 
     assert [code for code, _ in report.ex_events] == [600000]
     assert report.ex_events[0][1] == pytest.approx(0.9, abs=1e-3)
@@ -378,7 +378,7 @@ def test_daily_update_pending_verify_keeps_failed_codes(env, monkeypatch):
     use_snapshot(monkeypatch, today_snapshot())
     use_bs(monkeypatch, {600001: []})
 
-    report = dm.daily_update(TODAY)
+    report = dm.daily_update(TODAY, source="em")
 
     assert dm.load_state()["pending_verify"] == [600001]
     assert any("pending_verify 校验无数据（600001）" in text for text in report.warnings)
@@ -394,7 +394,7 @@ def test_pending_verify_caps_at_50_per_run(env, monkeypatch):
     use_snapshot(monkeypatch, today_snapshot())
     source = use_bs(monkeypatch, {code: make_rows(code, [TODAY]) for code in codes})
 
-    dm.daily_update(TODAY)
+    dm.daily_update(TODAY, source="em")
 
     assert len(source.calls) == 50
     assert [call[0] for call in source.calls] == codes[:50]
@@ -414,7 +414,7 @@ def test_daily_update_prunes_old_rows_and_keeps_g_bitwise(env, monkeypatch):
     use_snapshot(monkeypatch, today_snapshot())
     use_bs(monkeypatch, {})
 
-    dm.daily_update(TODAY)
+    dm.daily_update(TODAY, source="em")
 
     min_keep = int(DAYS[7])  # nth_back(TODAY=DAYS[16], 9) = DAYS[7]
     frame = daily_frame()
@@ -437,7 +437,7 @@ def test_daily_update_snapshot_integrity_error_does_not_write(env, monkeypatch):
     use_snapshot(monkeypatch, [snap_row(600000, TODAY, 11.65, 11.60)])  # 1 行 < 0.9 × 3
 
     with pytest.raises(dm.DataIntegrityError):
-        dm.daily_update(TODAY)
+        dm.daily_update(TODAY, source="em")
 
     assert len(daily_frame()) == before
     state = dm.load_state()
@@ -461,6 +461,94 @@ def test_daily_update_bs_source_fills_today(env, monkeypatch):
     assert daily_count(day=TODAY) == 3
     assert [call[0] for call in source.calls] == CODES
     assert all(call[2] == dm._fmt_date(TODAY) and call[3] == dm._fmt_date(TODAY) for call in source.calls)
+
+
+# ---------------------------------------------------------------------------
+# T07A / D0：全市场缺口回补与 BaoStock 补跑的完整性校验（DATA_PLAN §4）
+# ---------------------------------------------------------------------------
+
+
+def _file_bytes(path) -> bytes:
+    return path.read_bytes() if path.exists() else b""
+
+
+def test_market_gap_empty_backfill_raises_and_keeps_db(env, monkeypatch):
+    """缺 2 个交易日、BaoStock 返回空 → DataIntegrityError；库与 state 都不变。"""
+    write_base_db(days=DAYS[:14])  # 缺 DAYS[14] 与 PREV=DAYS[15]
+    use_snapshot(monkeypatch, today_snapshot())
+    use_bs(monkeypatch, {})
+    before_db = _file_bytes(config.PATHS.daily_file)
+    before_state = _file_bytes(config.PATHS.state_file)
+
+    with pytest.raises(dm.DataIntegrityError):
+        dm.daily_update(TODAY, source="em")
+
+    assert _file_bytes(config.PATHS.daily_file) == before_db
+    assert _file_bytes(config.PATHS.state_file) == before_state
+
+
+def test_market_gap_partial_backfill_raises(env, monkeypatch):
+    """缺 2 个交易日、BaoStock 只返回其中 1 天 → DataIntegrityError；库与 state 都不变。"""
+    write_base_db(days=DAYS[:14])
+    use_snapshot(monkeypatch, today_snapshot())
+    only_prev = {code: make_rows(code, [PREV], start_price_c=1140) for code in CODES}
+    use_bs(monkeypatch, only_prev)
+    before_db = _file_bytes(config.PATHS.daily_file)
+    before_state = _file_bytes(config.PATHS.state_file)
+
+    with pytest.raises(dm.DataIntegrityError, match="缺少交易日"):
+        dm.daily_update(TODAY, source="em")
+
+    assert _file_bytes(config.PATHS.daily_file) == before_db
+    assert _file_bytes(config.PATHS.state_file) == before_state
+
+
+def test_bs_source_with_too_few_stocks_raises(env, monkeypatch):
+    """``source="bs"`` 时 BaoStock 只返回 1/3 只股票（< 90%）→ DataIntegrityError，库不变。"""
+    write_base_db()
+    use_bs(monkeypatch, {600000: make_rows(600000, [TODAY], start_price_c=1160)})
+    before_db = _file_bytes(config.PATHS.daily_file)
+
+    with pytest.raises(dm.DataIntegrityError, match="不足"):
+        dm.daily_update(TODAY, source="bs")
+
+    assert _file_bytes(config.PATHS.daily_file) == before_db
+    assert dm.load_state()["last_update_date"] == 0
+
+
+def test_gap_days_lists_missing_trading_days(env):
+    """``_gap_days`` 只列出缺失区间内的交易日（非交易日不算）。"""
+    calendar = dm.Calendar(dates=np.array([20240102, 20240103, 20240104, 20240105, 20240108], dtype=np.int32))
+    assert dm._gap_days(calendar, 20240102, 20240108) == [20240103, 20240104, 20240105, 20240108]
+    assert dm._gap_days(calendar, 20240105, 20240108) == [20240108]
+    assert dm._gap_days(calendar, 20240108, 20240108) == []
+
+
+def test_daily_update_auto_source_uses_chain_and_records_actual_source(env, monkeypatch):
+    """``source="auto"`` 按数据源链取快照：可用的第一个源被使用，UpdateReport/state 记录实际数据源。"""
+    write_base_db()
+    frame = snapshot(today_snapshot())
+    use_bs(monkeypatch, {})
+    monkeypatch.setattr(dm, "fetch_snapshot_tx", lambda today: frame.copy())
+    monkeypatch.setattr(dm, "fetch_snapshot_em", _fail_source)
+
+    report = dm.daily_update(TODAY, source="auto")
+
+    assert report.source == "tx" and report.rows_added == 3
+    assert dm.load_state()["last_source"] == "tx"
+    assert any("数据源：tx" in text for text in report.warnings)
+    assert daily_count(day=TODAY) == 3
+
+    # 第一个源失败 → 换下一个（东财）
+    monkeypatch.setattr(config, "SNAPSHOT_SOURCES", ("tx", "em", "sina", "bs"))
+    monkeypatch.setattr(dm, "fetch_snapshot_tx", _fail_source)
+    monkeypatch.setattr(dm, "fetch_snapshot_em", lambda today: frame.copy())
+    again = dm.daily_update(TODAY, source="auto", force=True)
+    assert again.source == "em" and dm.load_state()["last_source"] == "em"
+
+
+def _fail_source(today):
+    raise dm.DataSourceError("该数据源不可用")
 
 
 def test_daily_update_rejects_unknown_source(env, monkeypatch):

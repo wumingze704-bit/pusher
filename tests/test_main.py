@@ -181,6 +181,7 @@ def catchup_env(paths, monkeypatch):
         return {"systemic": env.get("systemic", False)}
 
     monkeypatch.setattr(dm, "daily_update", fake_update)
+    monkeypatch.setattr(dm, "bs_wait_ready", lambda day: True)
     monkeypatch.setattr(main, "run_scan", fake_scan)
     monkeypatch.setattr(dm, "daily_sample_check", fake_check)
     monkeypatch.setattr(nt, "send_daily", lambda rep, res: env["push"].append(res) or True)
@@ -230,6 +231,54 @@ def test_catchup_systemic_issue_sends_correction_when_result_changes(catchup_env
     assert catchup_env["scan"] == 1  # 抽检后的重新扫描
     assert len(catchup_env["correction"]) == 1
     assert int(dm.load_state()["last_push_date"]) == TRADING_DAY
+
+
+def test_daily_skips_quietly_on_assumed_holiday(paths, monkeypatch):
+    """外推的暂定交易日且没有当日行情（快照时间戳不是今天）→ 视为休市，退出码 0 且不告警。"""
+    alerts: list = []
+    monkeypatch.setattr(main, "_now", lambda: datetime(2024, 1, 2, 16, 40, tzinfo=SH))
+    assumed = dm.Calendar(
+        dates=np.array([20240102], dtype=np.int32), covers_until=20240201, assumed_from=20240101,
+    )
+    monkeypatch.setattr(dm, "get_calendar", lambda refresh=True: assumed)
+    monkeypatch.setattr(dm, "refresh_meta_safe", lambda: None)
+    _mark_cold_start_done()
+
+    def stale(today, source="auto", force=False):
+        raise dm.DataSourceError(
+            "所有快照数据源都失败：tx：DataIntegrityError: 腾讯行情有 3000 只股票的时间戳不是 20240102 日 15:00 之后"
+        )
+
+    monkeypatch.setattr(dm, "daily_update", stale)
+    monkeypatch.setattr(nt, "send_alert", lambda stage, exc: alerts.append(stage))
+
+    assert main.main(["daily"]) == 0
+    assert alerts == []
+
+
+def test_daily_uses_auto_source_chain(paths, monkeypatch):
+    """``daily`` 用 ``daily_update(source="auto")``（T07A：按数据源链取快照）。"""
+    seen: list[str] = []
+    monkeypatch.setattr(main, "_now", lambda: datetime(2024, 1, 2, 16, 40, tzinfo=SH))
+    monkeypatch.setattr(dm, "get_calendar", lambda refresh=True: _cal())
+    monkeypatch.setattr(dm, "refresh_meta_safe", lambda: None)
+    monkeypatch.setattr(
+        dm, "daily_update",
+        lambda today, source="auto", force=False: seen.append(source) or dm.UpdateReport(date=today, source="tx", n_stocks=3),
+    )
+    monkeypatch.setattr(main, "run_scan", lambda today: _fake_scan())
+    _mark_cold_start_done()
+
+    assert main.main(["daily", "--dry-run"]) == 0
+    assert seen == ["auto"]
+
+
+def test_catchup_alerts_when_baostock_not_ready(catchup_env, monkeypatch):
+    """补跑前 BaoStock 未就绪 → 告警、退出码 1，不执行补跑。"""
+    _set_state(last_update_date=0, last_push_date=0)
+    monkeypatch.setattr(dm, "bs_wait_ready", lambda day: False)
+    assert main.main(["catchup"]) == 1
+    assert catchup_env["alerts"] == ["update"] and catchup_env["update"] == []
 
 
 def test_catchup_systemic_issue_no_correction_when_result_same(catchup_env):

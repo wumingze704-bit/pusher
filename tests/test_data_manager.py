@@ -365,6 +365,53 @@ def test_calendar_nth_back():
         cal.nth_back(20251009, -1)
 
 
+def test_extend_calendar_forward_covers_30_days_and_skips_fixed_holidays():
+    """数据源只到 20261231 时，向后外推到今天 + 30 个自然日；元旦（固定节假日）与周末不算交易日。"""
+    dates = np.array([20261230, 20261231], dtype=np.int32)
+    flags = np.array([1, 1])
+    all_dates, open_flags, assumed_from = dm._extend_calendar_forward(20261225, dates, flags)
+    assert assumed_from == 20270101
+    assert int(all_dates.max()) == 20270124  # 20261225 + 30 个自然日
+    mapping = dict(zip(all_dates.tolist(), open_flags.tolist()))
+    assert mapping[20261230] == 1 and mapping[20261231] == 1
+    assert mapping[20270101] == 0  # 元旦：固定节假日
+    assert mapping[20270102] == 0 and mapping[20270103] == 0  # 周末
+    assert mapping[20270104] == 1  # 周一：暂定交易日
+
+
+def test_extend_calendar_forward_noop_when_source_covers_target():
+    """数据源已覆盖到今天 + 30 天时不做外推（assumed_from=0）。"""
+    dates = np.array([20261230, 20270124], dtype=np.int32)
+    all_dates, open_flags, assumed_from = dm._extend_calendar_forward(20261225, dates, np.array([1, 1]))
+    assert assumed_from == 0
+    assert all_dates.tolist() == [20261230, 20270124]
+    assert open_flags.tolist() == [1, 1]
+
+
+def test_calendar_assumed_from_roundtrip(monkeypatch, temp_paths):
+    """外推信息（assumed_from / covers_until / source）随 calendar.parquet 元数据持久化并读回。"""
+    all_dates = np.array([20261224, 20261225, 20261228, 20270101, 20270104], dtype=np.int32)
+    cal = dm.Calendar(
+        dates=np.array([20261224, 20261225, 20261228, 20270104], dtype=np.int32),
+        covers_until=20270124, source="baostock+assumed", all_dates=all_dates, assumed_from=20270101,
+    )
+    dm._save_calendar(cal)
+    loaded = dm._load_calendar()
+    assert loaded is not None
+    assert loaded.assumed_from == 20270101 and loaded.covers_until == 20270124
+    assert loaded.source == "baostock+assumed"
+    assert dm.is_assumed_trading_day(loaded, 20270104) is True
+    assert dm.is_assumed_trading_day(loaded, 20261228) is False
+    assert dm.is_assumed_trading_day(cal, 20261225) is False
+
+
+def test_is_no_market_today_reads_snapshot_error_text():
+    assert dm.is_no_market_today(dm.DataIntegrityError("腾讯行情有 3 只股票的时间戳不是 20261225 日 15:00 之后"))
+    assert dm.is_no_market_today(dm.DataSourceError("所有快照数据源都失败：tx：DataIntegrityError: 快照疑似旧数据"))
+    assert not dm.is_no_market_today(dm.DataIntegrityError("快照行数不足"))
+    assert not dm.is_no_market_today(None)
+
+
 def test_get_calendar_prefers_baostock(monkeypatch, temp_paths):
     monkeypatch.setattr(dm, "_today", lambda: 20251015)
     cal = _fixture_calendar("baostock")

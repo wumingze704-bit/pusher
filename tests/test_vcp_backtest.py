@@ -55,6 +55,15 @@ def test_entry_intraday_trigger_fills_at_trigger_with_slippage():
     assert res.entry_price == pytest.approx(10.00 * 1.002)
 
 
+def test_entry_price_capped_by_day_high_when_high_just_touches_trigger():
+    """最高价恰好等于触发价时，滑点后的成交价不得超过当天最高价（真实数据审计发现，T12-1）。"""
+    panel = bars([(10.00, 10.10, 9.95, 10.00), (9.90, 10.00, 9.85, 10.05), (10.05, 10.30, 10.00, 10.25)])
+    res = ve.simulate_exit(panel, 0, 0, plan(10.00, 10.10, 9.50), BP, SP)
+    assert res is not None
+    assert res.entry_price == pytest.approx(10.00)  # min(10.00×1.002, 10.10 限价, 当天最高价 10.00)
+    assert res.entry_price <= 10.00 + 1e-9
+
+
 def test_entry_gap_above_limit_without_pullback_no_fill():
     """开盘跳空高于限价且最低价未回落 → 不成交。"""
     panel = bars([(10.00, 10.10, 9.95, 10.00), (10.20, 10.30, 10.15, 10.25), (10.25, 10.30, 10.20, 10.28)])

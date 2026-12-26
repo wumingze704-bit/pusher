@@ -501,6 +501,33 @@ def test_load_panel_without_calendar_uses_data_dates(temp_paths, caplog):
     assert "没有交易日历缓存" in caplog.text
 
 
+def test_load_panel_streaming_matches_compute_g_across_batches(temp_paths, monkeypatch):
+    """流式读取（小块、股票跨越批次边界）的结果与默认批大小逐位一致，G 与 compute_g 逐位一致（T04-1）。"""
+    _prepare_market(120, [600000, 600001, 600002])
+    normal = dm.load_panel()
+
+    table = dm.read_daily()
+    codes = table.column("code").to_numpy(zero_copy_only=False)
+    dates = table.column("date").to_numpy(zero_copy_only=False)
+    close = table.column("close").to_numpy(zero_copy_only=False)
+    pre = table.column("preclose").to_numpy(zero_copy_only=False)
+    g_expected = dm.compute_g(codes, close, pre, dm.read_gbase())
+
+    monkeypatch.setattr(dm, "_SCAN_BATCH_ROWS", 7)  # 强制同一只股票被切到多个批次里
+    streamed = dm.load_panel()
+
+    assert np.array_equal(streamed.dates, normal.dates)
+    assert np.array_equal(streamed.codes, normal.codes)
+    for name in PANEL_FIELDS:
+        assert np.array_equal(getattr(streamed, name), getattr(normal, name)), f"流式 {name} 与默认批大小不逐位相等"
+    ti = np.searchsorted(normal.dates, dates)
+    cj = np.searchsorted(normal.codes, codes)
+    assert normal.traded[ti, cj].all()
+    assert np.array_equal(normal.g[ti, cj], g_expected)
+    expected_close = (close.astype(np.float64) * g_expected / 100.0).astype(np.float32)
+    assert np.array_equal(normal.close[ti, cj], expected_close)
+
+
 def test_load_panel_error_branches(temp_paths):
     with pytest.raises(dm.DataSourceError):  # daily.parquet 不存在
         dm.load_panel()

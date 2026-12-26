@@ -227,6 +227,21 @@ def daily_table():
 # ---------------------------------------------------------------------------
 
 
+def test_fetch_bars_baostock_keeps_traded_rows_marked_suspended(monkeypatch):
+    """BaoStock 标 tradestatus=0 但当天有成交（volume>0）的行要保留（真实数据 600647 2024-06-13，T04-3）。"""
+    rows = make_rows(600000, DAYS)
+    # 把 DAYS[3] 那一行改成 tradestatus=0 但保留价格与成交量（BaoStock 的错标）
+    idx = [i for i, row in enumerate(rows) if row[0].endswith(f"{int(DAYS[3]) % 100:02d}") and row[0].startswith(f"{int(DAYS[3]) // 10000}-{int(DAYS[3]) // 100 % 100:02d}")]
+    assert len(idx) == 1
+    rows[idx[0]][9] = "0"
+    source = use_source(monkeypatch, {600000: [rows]})
+    with dm.bs_session():
+        frame = dm.fetch_bars_baostock([600000], int(DAYS[0]), int(DAYS[-1]))
+    assert len(source.calls) == 1
+    assert int(DAYS[3]) in set(frame["date"].tolist())  # 有成交 → 保留
+    assert len(frame) == len(DAYS)
+
+
 def test_fetch_bars_baostock_filters_suspended_and_empty_rows(monkeypatch):
     """停牌行（tradestatus=0）与空字符串行都被过滤；价格转元、volume 为股，normalize_bars 后是整数分。"""
     rows = make_rows(600000, DAYS, suspended=(int(DAYS[3]),), empty=(int(DAYS[7]),), is_st=1)
