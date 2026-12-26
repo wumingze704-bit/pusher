@@ -119,7 +119,7 @@ Python 版本：建议用 `uv` 创建 **Python 3.12** 虚拟环境。Ubuntu 26.0
 | 交易日历                           | BaoStock `query_trade_dates`，备用 AKShare `tool_trade_date_hist_sina` | 每次运行时尝试刷新                          | 用缓存，记录警告；缓存不覆盖今天时报错告警 |
 | 股票元数据（名称、上市和退市日期） | BaoStock `query_stock_basic`（1 次调用返回全市场）                     | 每次运行时尝试刷新                          | 用缓存，记录警告                           |
 | 冷启动历史数据                     | BaoStock `query_history_k_data_plus`（`adjustflag=3` 不复权）          | 仅首次，约 3,400 次请求                     | 断点续传                                   |
-| 每日收盘快照                       | AKShare `stock_zh_a_spot_em`（东方财富）                               | 每个交易日 1 次调用（接口内部分页）         | 告警，由 18:15 补跑任务改用 BaoStock       |
+| 每日收盘快照                       | 数据源链 `SNAPSHOT_SOURCES`：腾讯行情（可用）→ 东财 `stock_zh_a_spot_em` → 新浪行情（不可用，未实现适配器）→ BaoStock 兜底（T07A / `reports/probe/DECISION.md`） | 每个交易日 1 次；按链顺序尝试，失败或未通过 `validate_snapshot` 就换下一个 | 链中全部失败 → 告警；网页源不可用时 `daily` 改在 18:15 运行（本决策为 16:30） |
 | 缺口回补                           | BaoStock                                                               | 按需                                        |                                            |
 | 每日抽检                           | BaoStock，当天除权和复牌的股票 + 随机 200 只                           | 每个交易日 18:15                            | §3.6                                       |
 | 全量对账                           | BaoStock，全部股票最近 10 个交易日                                     | 每周六                                      | §3.6                                       |
@@ -133,6 +133,12 @@ Python 版本：建议用 `uv` 创建 **Python 3.12** 虚拟环境。Ubuntu 26.0
 - BaoStock 的当日日线大约在北京时间 17:30 之后才可用，所以 16:30 的主任务只用东财快照，BaoStock 相关的当日检查放在 18:15。
 - 所有数据源适配函数输出统一的标准列（§3.2），上层代码不接触各数据源的原始列名。
 
+**T07A 补充（2026-12-25 实测，`reports/probe/DECISION.md`）**
+
+- 东财 `push2` 对东京服务器 IP 同样限流（连续 4 次 `Push2RateLimitError`），但东财列表接口第 1 页直接请求返回 HTTP 200（接口未变，是限流）；新浪 `hq.sinajs.cn` 返回 HTTP 403。因此数据源链为 `SNAPSHOT_SOURCES = ("tx", "em", "sina", "bs")`：腾讯在前，东财和不可用的新浪保留在后面（以后可能恢复），BaoStock 永远最后。
+- 腾讯适配器 `fetch_snapshot_tx`：每次 `TX_BATCH=60` 只、间隔 `TX_INTERVAL=0.2` 秒；字段位置已与 BaoStock 逐项核对（现价 / 昨收 / 今开 / 成交量（手）/ 时间 / 最高 / 最低 / 成交额（万元））；时间戳不是当天 15:00 之后抛 `DataIntegrityError`；单位换算（手 → 股、万元 → 元）、剔除停牌、按名称判断 ST。实测 3,186 只、61.8 秒，与 BaoStock 的 OHLC 完全相等比例 1.0000（50 只抽样），成交量差中位数 5.5 股、成交额相对误差中位数 2.3e-5。
+- `fetch_snapshot(today, warnings, last) -> tuple[pd.DataFrame, str]`：按链顺序尝试，失败或未通过 `validate_snapshot` 就换下一个并记录原因；全部失败抛 `DataSourceError`。`daily_update(source="auto")` 使用它，`UpdateReport.source` 与 `state.last_source` 记录实际使用的数据源（`em` / `tx` / `bs`）。
+
 ### 2.4 BaoStock 会话规则
 
 BaoStock 使用一条 TCP 长连接。冷启动、补跑和全量对账都要连续发出约 3,400 次请求，连接中途可能被服务端断开，也可能卡住不返回。以下规则适用于所有 BaoStock 调用（冷启动、缺口回补、补跑、每日抽检、对账、次日除权查询），统一由 `bs_query()` 实现，其他代码禁止直接调用 baostock 的查询函数。
@@ -144,7 +150,9 @@ BaoStock 使用一条 TCP 长连接。冷启动、补跑和全量对账都要连
 | B3   | 每次请求检查两次 `error_code`：发出请求后一次，读完全部结果后再一次（分页读取途中也可能断开）。`error_code != '0'` 一律视为失败，**禁止把失败当作"没有数据"**；读到一半的结果全部丢弃 |
 | B4   | 遇到网络错误、超时或非 0 错误码：登出（忽略登出时的异常）→ 重新登录 → 按 1s、2s、4s 退避重试，最多 3 次。仍失败则抛出 `DataSourceError`，绝不返回空结果                               |
 | B5   | 每发出 200 次请求，主动登出并重新登录一次，不依赖一条连接跑完全程                                                                                                                     |
-| B6   | 记录重新登录的次数和原因，写入任务报告                                                                                                                                                |
+| B6   | 记录重新登录的次数和原因，写入任务报告
+
+**T07A 补充**：`BS_WORKERS` 默认 1（实测 2 / 3 进程的加速只有 1.27× / 1.17×，远低于启用所需的 2.5×，而且多次出现连接被重置），所以**未启用多进程**，B1 仍是单会话单线程。以后在 `DECISION.md` 判定 `T > 3 小时` 且 3 进程加速 ≥ 2.5× 时才启用（每个进程独立登录，各自遵守 B2–B6，失败的代码交回主进程重试）。
 
 ---
 
@@ -176,7 +184,7 @@ BaoStock 使用一条 TCP 长连接。冷启动、补跑和全量对账都要连
 | `amount`                    | int64 | 元，四舍五入取整                                                         |
 | `is_st`                     | int8  | 1 = ST / \*ST / 退市整理                                                 |
 
-- 只存有成交的 K 线（BaoStock `tradestatus=1` 且 `volume>0`），停牌日不写入。
+- 只存有成交的 K 线（BaoStock `volume>0`；真正停牌日的 volume 为空/0）。**2026-12-25 修正**：个别股票会被 BaoStock 标成 `tradestatus=0` 但当天实际有成交（如 600647 的 2024-06-13：volume 2,621,826、close 1.79），只按 `tradestatus` 过滤会漏掉真实交易日并让下一行的复权比例失真（T04-3），因此改为**以成交量为准**；停牌日不写入。
 - 按 `code`、`date` 升序排序；主键 `(code, date)` 唯一。
 - 写入参数：`compression="zstd", compression_level=9, row_group_size=262144`。文件超过 100MB 时，5 个价格列改用 `DELTA_BINARY_PACKED` 编码（这些列需要关闭字典编码）。
 - 原子写入：先写 `daily.parquet.tmp`，把旧文件改名为 `.bak`，再用 `os.replace` 把 tmp 换成正式文件。
@@ -187,7 +195,7 @@ BaoStock 使用一条 TCP 长连接。冷启动、补跑和全量对账都要连
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `meta.parquet`                      | `code:int32, name:str, ipo_date:int32, out_date:int32（0 表示未退市）, updated:int32`。每次刷新整体覆盖                                                                                                                            |
 | `g_base.parquet`                    | `code:int32, g_base:float64`，即每只股票在库中第一根 K 线处的累计复权因子（§3.3）。只在删除过期数据时更新                                                                                                                          |
-| `calendar.parquet`                  | `date:int32, is_open:int8`，覆盖到"今天 + 30 个自然日"以上                                                                                                                                                                         |
+| `calendar.parquet`                  | `date:int32, is_open:int8`，覆盖到"今天 + 30 个自然日"以上。**2026-12-25 补充**：数据源只返回到当年年底（跨年休市安排未发布）时，`_extend_calendar_forward` 向后外推"暂定交易日"（周一到周五、排除固定节假日 1/1、5/1–3、10/1–7），元数据 `assumed_from` 记录外推起点（0 = 全部由数据源确认）；`main.py` 在"外推日且没有当日行情（快照时间戳不是今天 / 疑似旧数据）"时视为休市、安静退出不告警（T02-1） |
 | `state.json`                        | `{"last_update_date", "last_push_date", "last_push_digest", "last_source", "cold_start": {"done", "codes_done": [...], "retry": [...], "failed": [...]}, "pending_verify": [...], "last_reconcile_date", "last_crosscheck_month"}` |
 | `data/coldstart/batch_XXXX.parquet` | 冷启动临时批次文件，合并成功后删除                                                                                                                                                                                                 |
 
@@ -259,7 +267,7 @@ t 日价格尺度 P^q_s(t) = P^h_s / G_t               (s ≤ t；在 t 当天�
 
 ```
 1. 读取 state；last_update_date == today 且没有 --force → 返回"已更新"（幂等）
-2. 获取快照并标准化:
+2. 获取快照并标准化（T07A：`source="auto"` 时按 `SNAPSHOT_SOURCES` 数据源链依次尝试，见 §2.3）:
      只保留主板代码 → 只保留 成交量>0 且 最新价>0 的行（剔除停牌股）
      volume = 成交量(手) × 100；价格转为分；按名称判断 is_st；date = today
    校验（任何一项失败都抛出 DataIntegrityError，不写库）:
@@ -267,7 +275,10 @@ t 日价格尺度 P^q_s(t) = P^h_s / G_t               (s ≤ t；在 t 当天�
      b. 是否旧数据：≥ 50% 股票的 (close, volume) 与库中最后一行完全相同 → 判定为旧数据
      c. 合理性：low ≤ min(open, close) ≤ max(open, close) ≤ high，low > 0；
         非 ST、非新股的 |close/preclose − 1| ≤ 10.5%。不合理的行剔除并记录，剔除超过 1% 则报错
+   T07A：某个源请求失败或未通过上面的校验 → 记录原因并尝试链中的下一个源；全部失败抛 DataSourceError
 3. 全市场缺口：库中最大日期 < 上一个交易日 → 用 BaoStock 回补 [最大日期+1, 上一个交易日]
+   回补结果必须覆盖每个缺失的交易日，且每天的股票数 ≥ 近 5 日平均的 90%；否则抛出
+   DataIntegrityError，今天的数据也不写入，state 不更新（T07A 修复）
 4. 单只缺口：快照中有成交、但库中最后日期 < 上一个交易日的股票（复牌股或漏数据）
      → 用 BaoStock 拉取 [最后日期+1, 上一个交易日]；只返回停牌记录说明是正常停牌
 5. 除权检测：库中最后收盘价与快照 preclose 相差 ≥ 1 分 → 记为除权事件（r = 最后收盘 / preclose）
@@ -284,9 +295,9 @@ t 日价格尺度 P^q_s(t) = P^h_s / G_t               (s ≤ t；在 t 当天�
 
 | 任务        | 时间                                                 | 行为                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | ----------- | ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `catchup`   | 每个交易日 18:15                                     | ① 今天未更新 → 用 BaoStock 逐只拉取今天的数据（约 3,300 次请求，15–40 分钟），然后走完整流程，推送中注明"数据源：BaoStock 补跑"。② 已更新但未推送 → 重新扫描并推送。③ 执行每日抽检（下一行）                                                                                                                                                                                                                                                          |
+| `catchup`   | 每个交易日 18:15                                     | ① 今天未更新 → 先做 BaoStock 就绪检查 `bs_wait_ready(today)`，再用 BaoStock 逐只拉取今天的数据（约 3,300 次请求，耗时以 `reports/probe/DECISION.md` 的实测为准，估算 36 分钟；股票数校验与 §3.5 第 2a 步相同，不足报错、不写库），然后走完整流程，推送中注明"数据源：BaoStock 补跑"。② 已更新但未推送 → 重新扫描并推送。③ 执行每日抽检（下一行，抽检前同样先 `bs_wait_ready`）                                                                                                                                                                                                                                                          |
 | 每日抽检    | `catchup` 内执行                                     | 抽样 = 当天除权的股票 + 当天复牌的股票 + 随机 200 只（随机种子 = 日期，结果可复现）。用 BaoStock 拉取今天的数据（尚未就绪时改查上一个交易日），比较 OHLC 和 preclose（必须完全相等）、volume（差值 ≤ max(100 股, 0.1%)）、amount（相对误差 ≤ 0.5%）。不一致的行以 BaoStock 为准覆盖。不一致比例 > 5% 时视为系统性问题：告警，并用 BaoStock 重拉全市场当天数据；重新扫描后如果候选股或价格与已推送的不同，发送"更正"推送（用 `last_push_digest` 比较） |
-| `reconcile` | 每周六 10:00                                         | 对全部股票用 BaoStock 拉取最近 10 个交易日，与库中数据比较，不一致时以 BaoStock 为准覆盖，补齐缺失行；推送对账周报（修正数、补齐数、文件大小）                                                                                                                                                                                                                                                                                                        |
+| `reconcile` | 每周六 10:00                                         | 对全部股票用 BaoStock 拉取最近 10 个交易日，与库中数据比较，不一致时以 BaoStock 为准覆盖，补齐缺失行；推送对账周报（修正数、补齐数、文件大小）。T07A：`RECONCILE_GROUPS=1`（本次 DECISION）时一次全量；=5 时按 `code % 5` 分组、每个交易日对账 1 组（`group_codes` / `reconcile_group`）                                                                                                                                                                                                                                                                                                        |
 | 跨源核对    | 冷启动后 1 次，之后每月第一个周六随 `reconcile` 执行 | 随机抽股票，用 AKShare 东财不复权历史比较整个窗口的 OHLC（完全相等）和 volume（差 ≤ 1 手）。不一致行占比 > 0.1% 时告警，并在报告中列出明细                                                                                                                                                                                                                                                                                                            |
 
 ### 3.7 加载面板（`load_panel`）
@@ -694,6 +705,49 @@ vol_pctl_t    = vol20_t 在 [t−249, t] 内的百分位
 
 ---
 
+### 4.14 策略插件框架（STRATEGIES §2–§4、§6）
+
+策略是插件：`strategies/` 包注册全部策略，`config.ACTIVE_STRATEGIES` 改一行即可切换，也可以同时启用多个。
+本文只列与既有接口的差异；完整规则见 `docs/STRATEGIES.md`。
+
+**注册表与协议**（`strategies/__init__.py`、`strategies/base.py`）
+
+- `REGISTRY`、`get_strategy(name, params=None)`、`get_strategies(names)`；`STRATEGY_PARAMS` 只能覆盖
+  该策略的 `key_params`（§6.3）。
+- `Strategy` 协议：`name / label / window / warmup / min_listed / params / key_params / regime_exempt` 与
+  `prefilter(f, panel)`、`detect(panel, f, j, t)`、`plan(setup, panel, f, j, t, rp, bp, capital, mult)`、
+  `score(setup, f, j, t)`（`score_batch` 可选，用于需要横截面排名的评分，如 S2 的成交额百分位）。
+- `Setup(kind, metrics, pattern, values)`：策略识别出的形态；`metrics` 是推送展示用的指标。
+- `base.py` 的共用下单辅助：`floor_tick / ceil_tick / clamp_stop / position_size / check_plan / make_order_plan`；
+  `check_plan` 检查 `stop < trigger ≤ buy_limit ≤ 次日涨停价`（`dip_below` 时为 `stop < trigger ≤ buy_limit`）、
+  价格为 0.01 元的整数倍、股数为 100 的倍数。`vcp_engine` 把原来的名字全部再导出，接口不变。
+
+**两个入场类型**（§2.3）
+
+| 类型 | 条件单 | 次日成交模型 |
+| --- | --- | --- |
+| `break_above` | 股价 ≥ 触发价时以限价买入 | 沿用 §4.10（含涨停排队不成交） |
+| `dip_below` | 股价 ≤ 触发价时以限价买入；限价 = 触发价 × 1.005 | 开盘价 ≤ 触发价 → 按开盘价；否则最低价 ≤ 触发价 → 按 `min(触发价 × (1 + FILL_SLIPPAGE), 限价)`；否则作废。一字跌停当天按跌停价成交 |
+
+**离场规格 `ExitSpec`**（§2.4）字段：`breakeven_r / trail_ma / tight_ma / tighten_gain / take_profit_pct /
+time_stop_days / hold_while_limit_up / donchian_exit`；`simulate_exit` 读取 `plan.exit`（缺省为 VCP 的默认规格，
+参数仍是 `BREAKEVEN_R / TRAIL_MA / TIGHT_MA / TIGHTEN_GAIN`，行为逐位不变）。通用规则（初始止损、T+1、一字跌停顺延、
+收盘破位、被 ST、停牌持有、数据结束强制平仓）对所有策略都生效。同一天的处理顺序：前一交易日收盘决定的开盘卖出 →
+开盘价 ≤ 止损或 ≥ 止盈 → 盘中同时触及止损与止盈按止损、只触及止盈按 `max(最低价, floor_tick(止盈价 × (1 − FILL_SLIPPAGE)))`。
+
+**共用指标**（`strategies/indicators.py`，§4）：`zt / yz / touch / zb / ld / lb`、市场情绪 `ZT / LD / ZBR / LBH`、
+`ATRP / BIG60 / ZT120 / R20P` 与 `elastic(t)`；全部按需计算并按 `min_listed` 缓存（`E_t` 用策略自己的
+`min_listed`），滚动一律走 N1 滚动函数，满足 R6 / R9。
+
+**多策略回测与扫描**（§2.6）：`backtest(..., strategies=[...])` 每个策略分别生成信号、分别取自己的闸门状态
+（健康度规则按各自影子交易计算，策略可用 `regime_exempt` 豁免市场类规则），组合模拟时信号按
+`strategies` 顺序、再按各自评分排序，共用 3 个持仓名额和同一份资金；`summary["by_strategy"]` 给出分策略统计。
+`scan` 返回 `sections`（每节：策略名、验证状态、闸门系数、候选股），推送按节输出，每节最多 5 只、合计最多 15 只。
+
+**策略验证**（§6，`strategies/validation.py`）：固定的样本内外划分 `reports/strategies/SPLIT.json`（首次写入后不变）、
+判定标准与状态（✅ 通过 / 🟡 观察 / ❌ 未通过）、`STATUS.json`、`<名称>_validation.md`、`COMPARE.md` 与
+每周「策略体检」；`key_params` 最多测试 5 个版本（§6.3）。
+
 ## 5. 推送 `notifier.py`
 
 **WxPusher 接口**：`POST https://wxpusher.zjiecode.com/api/send/message`
@@ -754,6 +808,9 @@ python main.py daily [--force] [--dry-run]    # 16:30 主任务；--dry-run 只�
 python main.py catchup                        # 18:15 补跑 + 每日抽检
 python main.py reconcile                      # 周六全量对账（每月第一个周六附带跨源核对）
 python main.py backtest --start 20220101 --end 20251231 [--robust] [--no-regime] [--push]
+                                              # --strategy <名称>|all|a,b（缺省 = config.ACTIVE_STRATEGIES）
+python main.py strategy-list                  # 列出已注册的策略、验证状态、是否启用
+python main.py strategy-validate <名称>|all [--start] [--end]   # 按 STRATEGIES §6 验证并更新状态
 python main.py notify-test                    # 发送测试消息
 ```
 
@@ -853,6 +910,9 @@ finally:
 STRATEGY: StrategyParams; RISK: RiskParams; BACKTEST: BacktestParams; PATHS: Paths
 CAPITAL: float = 20000.0            # 使用者可每天手动更新
 TZ: str = "Asia/Shanghai"
+ACTIVE_STRATEGIES: tuple[str, ...] = ("vcp",)   # 策略切换（STRATEGIES §2.5）
+STRATEGY_PARAMS: dict[str, dict] = {}           # 只能覆盖 key_params（§6.3）
+SHADOW_ALL_STRATEGIES: bool = True              # 全部已注册策略每天算影子交易（策略体检）
 class ConfigError(Exception)
 def get_secret(name: str) -> str    # 读取环境变量（启动时加载 .env），缺失时抛 ConfigError
 def validate() -> None              # 例如 0 < RISK_PCT ≤ 0.025、MIN_STOP_PCT < MAX_STOP_PCT
@@ -912,9 +972,28 @@ def scan(panel, t_idx: int, sp, rp, capital: float, names: dict[int, str]) -> Sc
 @dataclass class BacktestResult: summary: dict, trades: pd.DataFrame, equity: pd.DataFrame, signals: pd.DataFrame,
                                  shadow: pd.DataFrame, regime: pd.DataFrame, audit: dict, robustness: dict | None
 class AuditError(Exception)
-def backtest(panel, start: int, end: int, sp, rp, bp, capital: float, regime_on: bool = True) -> BacktestResult
+def backtest(panel, start: int, end: int, sp, rp, bp, capital: float, regime_on: bool = True,
+             strategies=None) -> BacktestResult          # strategies：名称或策略对象列表（§4.14）
 def audit_trades(res: BacktestResult, panel, sp, rp, bp) -> dict                 # 不通过抛 AuditError
 def robustness(panel, start: int, end: int, sp, rp, bp, capital: float) -> dict  # §4.12
+def scan(panel, t_idx, sp, rp, capital, names, strategies=None, statuses=None, bp=None) -> ScanResult
+# strategies/（策略插件框架，§4.14）
+class Strategy(Protocol)             # name / label / window / warmup / min_listed / params / key_params /
+                                     # regime_exempt / prefilter / detect / plan / score（+ 可选 score_batch）
+@dataclass class Setup: kind, metrics: dict, pattern, values: dict
+@dataclass(frozen=True) class ExitSpec: breakeven_r, trail_ma, tight_ma, tighten_gain, take_profit_pct,
+                                        time_stop_days, hold_while_limit_up, donchian_exit
+@dataclass class ScanSection: name, label, status, regime, funnel, candidates, compact_list, rejects, entry_type
+扩展：OrderPlan（+ strategy / entry_type / take_profit / exit）；ScanResult（+ sections）
+def get_strategy(name, params=None, overrides=None) -> Strategy; def get_strategies(names=None) -> list[Strategy]
+def clamp_stop(stop, buy_limit, rp) -> float
+def check_plan(stop, trigger, buy_limit, up_next, down_next, entry_type, shares=None) -> None
+def make_order_plan(...) -> OrderPlan | Reject
+# strategies/validation.py
+def validate_strategy(name, panel, start, end, capital, out_dir=None, today=None, oos_start=None) -> dict
+def validate_all(panel, start, end, capital, names=None, out_dir=None, today=None, oos_start=None) -> dict
+def decide_status(metrics: dict) -> str; def strategy_health(panel, out_dir=None, lookback=None) -> list[dict]
+def load_status(out_dir=None) -> dict; def ensure_split(oos_start, out_dir=None, today=None) -> dict
 
 # notifier.py
 def send_markdown(summary: str, md: str) -> bool
@@ -985,6 +1064,9 @@ def send_report(title: str, md: str) -> bool                # 对账周报、回
 |          | TRAIL_MA / TIGHT_MA / TIGHTEN_GAIN                           | 20 / 10 / 0.20                                                                      |                                     |
 |          | IS_RATIO / BOOTSTRAP_N / RANDOM_SEEDS / SENS_PCT             | 0.6 / 2000 / 20 / 0.2                                                               |                                     |
 |          | MAX_BT_MEM_MB                                                | 480                                                                                 |                                     |
+| 策略切换 | ACTIVE_STRATEGIES                                            | ("vcp",)；可同时启用多个，排在前面的优先                                            | 通过验证的任意组合                  |
+|          | STRATEGY_PARAMS                                              | {}（按策略名覆盖参数，只允许该策略的 key_params，最多测试 5 个版本）                | §6.3                                |
+|          | SHADOW_ALL_STRATEGIES                                        | True（每天为全部已注册策略计算影子交易，用于每周策略体检）                          |                                     |
 | 运行     | RUN_NOT_BEFORE                                               | 15:30                                                                               |                                     |
 |          | HTTP_TIMEOUT / RETRIES                                       | (5, 20) / 3                                                                         |                                     |
 |          | BS_TIMEOUT / BS_MIN_INTERVAL / BS_RELOGIN_EVERY / BS_RETRIES | 30 秒 / 0.05 秒 / 200 次 / 3                                                        |                                     |

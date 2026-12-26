@@ -24,150 +24,63 @@ import pandas as pd
 import config
 from config import BacktestParams, StrategyParams
 
+# 策略插件框架（STRATEGIES §2）：公共工具在 strategies/base.py，VCP 在 strategies/vcp.py。
+# 这里把原来的名字再导出，既有测试与调用方的接口保持不变。
+from strategies import base as strategy_base
+from strategies import get_strategies, get_strategy, is_registered
+from strategies.base import (
+    ENTRY_BREAK_ABOVE,
+    ENTRY_DIP_BELOW,
+    ENTRY_TYPES,
+    ExitSpec,
+    OrderPlan,
+    Reject,
+    Setup,
+    Strategy,
+    _cents,
+    _check_window,
+    _col_chunks,
+    _eps_cents,
+    _is_main_board_code,
+    _stop_loss,
+    ceil_tick,
+    check_plan,
+    clamp_stop,
+    default_exit,
+    floor_tick,
+    limit_down_cents,
+    limit_up_cents,
+    make_order_plan,
+    next_day_limits,
+    position_size,
+    rolling_max,
+    rolling_min,
+    rolling_sum,
+    roundtrip_cost,
+    trade_cost,
+)
+from strategies.indicators import FeatureStub, clear_shared, get_shared
+from strategies.vcp import (
+    VcpPattern,
+    build_order,
+    detect_vcp,
+    detect_vcp_detail,
+    vcp_candidate_metrics,
+    vcp_prefilter,
+    vcp_score,
+    vcp_trend_mask,
+    zigzag,
+)
+
 logger = logging.getLogger(__name__)
 
 # 主板代码前缀（§3.1；与 data_manager.MAIN_BOARD_PREFIXES 一致，这里复制是因为
 # vcp_engine 是纯函数模块，不反向依赖 data_manager）
-_MAIN_BOARD_PREFIXES: tuple[str, ...] = ("600", "601", "603", "605", "000", "001", "002", "003")
+_MAIN_BOARD_PREFIXES: tuple[str, ...] = strategy_base.MAIN_BOARD_PREFIXES
 
 # §4.2 的 20 日成交额窗口与 §4.5 的 atr20_q 使用 20 日 ATR；§9 参数表没有单列这两个窗口
 _AMOUNT_WINDOW = 20
 ATR_STOP_WINDOW = 20
-
-
-# ---------------------------------------------------------------------------
-# §4.1 A 股规则工具（整数分运算）
-# ---------------------------------------------------------------------------
-
-
-def limit_up_cents(preclose_cents: int, pct: int = 10) -> int:
-    """涨停价（分）：(preclose × (100 + pct) + 50) // 100，四舍五入（§4.1）。"""
-    if int(pct) <= 0:
-        raise ValueError(f"涨跌幅必须为正数：{pct}")
-    return (int(preclose_cents) * (100 + int(pct)) + 50) // 100
-
-
-def limit_down_cents(preclose_cents: int, pct: int = 10) -> int:
-    """跌停价（分）：(preclose × (100 − pct) + 50) // 100，四舍五入（§4.1）。"""
-    if not 0 < int(pct) < 100:
-        raise ValueError(f"涨跌幅必须在 (0, 100) 内：{pct}")
-    return (int(preclose_cents) * (100 - int(pct)) + 50) // 100
-
-
-def _eps_cents() -> float:
-    """TICK_EPS 换算成“分”（N4：容差 0.0005 元 = 0.05 分）。"""
-    return float(config.RISK.TICK_EPS) * 100.0
-
-
-def floor_tick(x: float) -> float:
-    """向下取整到最小价位 0.01 元，``TICK_EPS`` 吸收 float32 存储误差（§4.1）。"""
-    return math.floor(float(x) * 100.0 + _eps_cents()) / 100.0
-
-
-def ceil_tick(x: float) -> float:
-    """向上取整到最小价位 0.01 元，``TICK_EPS`` 吸收 float32 存储误差（§4.1）。"""
-    return math.ceil(float(x) * 100.0 - _eps_cents()) / 100.0
-
-
-def _rate_at(schedule: tuple[tuple[int, float], ...], date: int) -> float:
-    """按生效日期在升序费率表里取费率（第一项生效日期为 0）。"""
-    rate = 0.0
-    for start, value in schedule:
-        if int(date) >= int(start):
-            rate = float(value)
-        else:
-            break
-    return rate
-
-
-def trade_cost(amount: float, side: str, date: int, bp: BacktestParams) -> float:
-    """单边交易费用（§4.1）：佣金（含最低 5 元）+ 过户费 + 卖出印花税。
-
-    ``side`` 只能是 ``"buy"`` 或 ``"sell"``；费率和生效日期全部来自 ``bp.FEE_SCHEDULE``。
-    """
-    value = float(amount)
-    if value < 0:
-        raise ValueError(f"成交额不能为负：{amount}")
-    kind = str(side).lower()
-    if kind not in ("buy", "sell"):
-        raise ValueError(f"side 必须是 buy/sell：{side!r}")
-    if value == 0:
-        return 0.0
-    commission = max(value * bp.COMMISSION, bp.MIN_COMMISSION)
-    transfer = value * _rate_at(bp.transfer_fee_schedule, date)
-    stamp = value * _rate_at(bp.stamp_duty_schedule, date) if kind == "sell" else 0.0
-    return commission + transfer + stamp
-
-
-def roundtrip_cost(buy_price: float, sell_price: float, shares: int, date: int, bp: BacktestParams) -> float:
-    """买入 + 卖出（同一日期计费）的往返费用（§8）。"""
-    qty = int(shares)
-    if qty <= 0:
-        return 0.0
-    buy_amount = float(buy_price) * qty
-    sell_amount = float(sell_price) * qty
-    return trade_cost(buy_amount, "buy", date, bp) + trade_cost(sell_amount, "sell", date, bp)
-
-
-# ---------------------------------------------------------------------------
-# N1 滚动函数：逐偏移累加（与加载长度、股票数无关的逐位一致结果）
-# ---------------------------------------------------------------------------
-
-
-def _check_window(arr: np.ndarray, w: int) -> None:
-    """校验滚动窗口与数组形状。"""
-    if not isinstance(w, (int, np.integer)) or int(w) < 1:
-        raise ValueError(f"滚动窗口必须是正整数：{w!r}")
-    if arr.ndim not in (1, 2):
-        raise ValueError(f"只支持 1D/2D 数组：ndim={arr.ndim}")
-
-
-def rolling_sum(x: np.ndarray, w: int) -> np.ndarray:
-    """滚动求和（N1）：前 w−1 行为 NaN，其余为 float64 逐偏移累加的结果。"""
-    arr = np.asarray(x)
-    _check_window(arr, w)
-    n = int(w)
-    T = arr.shape[0]
-    out = np.full(arr.shape, np.nan, dtype=np.float64)
-    if T < n:
-        return out
-    acc = out[n - 1 :]  # 视图：前 n−1 行保持 NaN
-    acc[...] = arr[n - 1 :]
-    for k in range(1, n):
-        acc += arr[n - 1 - k : T - k]
-    return out
-
-
-def rolling_max(x: np.ndarray, w: int) -> np.ndarray:
-    """滚动最大值（N1）：用 ``np.maximum`` 逐偏移合并；窗口内出现 NaN 则结果为 NaN。"""
-    arr = np.asarray(x)
-    _check_window(arr, w)
-    n = int(w)
-    T = arr.shape[0]
-    out = np.full(arr.shape, np.nan, dtype=np.float64)
-    if T < n:
-        return out
-    acc = out[n - 1 :]
-    acc[...] = arr[n - 1 :]
-    for k in range(1, n):
-        np.maximum(acc, arr[n - 1 - k : T - k], out=acc, casting="unsafe")
-    return out
-
-
-def rolling_min(x: np.ndarray, w: int) -> np.ndarray:
-    """滚动最小值（N1）：用 ``np.minimum`` 逐偏移合并；窗口内出现 NaN 则结果为 NaN。"""
-    arr = np.asarray(x)
-    _check_window(arr, w)
-    n = int(w)
-    T = arr.shape[0]
-    out = np.full(arr.shape, np.nan, dtype=np.float64)
-    if T < n:
-        return out
-    acc = out[n - 1 :]
-    acc[...] = arr[n - 1 :]
-    for k in range(1, n):
-        np.minimum(acc, arr[n - 1 - k : T - k], out=acc, casting="unsafe")
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -176,11 +89,32 @@ def rolling_min(x: np.ndarray, w: int) -> np.ndarray:
 
 
 def _rolling_mean(x: np.ndarray, w: int) -> np.ndarray:
-    """SMA：``rolling_sum(x, w) / w``，结果转为 float32。"""
-    acc = rolling_sum(x, w)
-    np.divide(acc, float(w), out=acc)
-    out = acc.astype(np.float32)
-    del acc
+    """SMA：``rolling_sum(x, w) / w``，结果转为 float32。
+
+    2D 输入按列分块：每块用 float64 算滚动和、除以 w 后转 float32（与整表 ``rolling_sum`` 再除再转逐位相同），
+    避免同时保留整表 float64 的滚动和（33MB）与 float32 结果（17MB）。
+    """
+    arr = np.asarray(x)
+    if arr.ndim == 1:
+        acc = rolling_sum(arr, w)
+        np.divide(acc, float(w), out=acc)
+        return acc.astype(np.float32)
+    n = int(w)
+    T = arr.shape[0]
+    out = np.full(arr.shape, np.nan, dtype=np.float32)
+    if T < n:
+        return out
+    cols = arr.shape[1]
+    step = max(1, int(_FEATURE_CHUNK_ELEMS // max(T, 1)))
+    for c0 in range(0, cols, step):
+        c1 = min(cols, c0 + step)
+        block = np.asarray(arr[:, c0:c1], dtype=np.float64)
+        acc = np.empty((T - n + 1, c1 - c0), dtype=np.float64)
+        acc[...] = block[n - 1 :]
+        for k in range(1, n):
+            acc += block[n - 1 - k : T - k]
+        np.divide(acc, float(n), out=acc)
+        out[n - 1 :, c0:c1] = acc.astype(np.float32)
     return out
 
 
@@ -190,29 +124,61 @@ def _is_main_board_code(code: int) -> bool:
 
 
 def _atr_pct(tr: np.ndarray, w: int, close: np.ndarray) -> np.ndarray:
-    """ATR_w / C（float32）：§4.2 的 ATR 用 SMA，不用 Wilder。"""
-    acc = rolling_sum(tr, w)
-    np.divide(acc, float(w), out=acc)
-    out = acc.astype(np.float32)
-    np.divide(out, close, out=out)
-    del acc
+    """ATR_w / C（float32）：§4.2 的 ATR 用 SMA，不用 Wilder。
+
+    按列分块计算（避免整表 float64 滚动和与 float32 结果并存）；逐元素公式不变，结果逐位一致。
+    """
+    T, N = tr.shape
+    n = int(w)
+    out = np.full((T, N), np.nan, dtype=np.float32)
+    if T < n:
+        return out
+    for c0, c1 in _col_chunks(T, N):
+        acc = rolling_sum(tr[:, c0:c1], n)
+        np.divide(acc, float(n), out=acc)
+        block = acc.astype(np.float32)
+        np.divide(block, close[:, c0:c1], out=block)
+        out[:, c0:c1] = block
+        del acc, block
     return out
 
 
+_FEATURE_CHUNK_ELEMS: int = 250_000  # 特征计算按列分块的元素上限（float64 约 2MB/块）
+
+
+def _col_chunks(rows: int, cols: int):
+    """按列分块（每块元素数 ≤ ``_FEATURE_CHUNK_ELEMS``）；逐元素计算顺序不变，结果与整表计算逐位相同。"""
+    step = max(1, int(_FEATURE_CHUNK_ELEMS // max(int(rows), 1)))
+    for c0 in range(0, int(cols), step):
+        yield c0, min(int(cols), c0 + step)
+
+
 def _atr_ratio(tr: np.ndarray, short: int, long: int) -> np.ndarray:
-    """ATR_short / ATR_long（float32）。"""
-    acc_short = rolling_sum(tr, short)
-    np.divide(acc_short, float(short), out=acc_short)
-    acc_long = rolling_sum(tr, long)
-    np.divide(acc_long, float(long), out=acc_long)
-    np.divide(acc_short, acc_long, out=acc_short)
-    out = acc_short.astype(np.float32)
-    del acc_short, acc_long
+    """ATR_short / ATR_long（float32）。
+
+    按列分块计算：避免两份 float64 的滚动和（各 33MB）与结果同时占满整表；逐元素公式不变，结果逐位一致。
+    """
+    T, N = tr.shape
+    out = np.full((T, N), np.nan, dtype=np.float32)
+    if T < int(long):
+        return out
+    for c0, c1 in _col_chunks(T, N):
+        block = tr[:, c0:c1]
+        acc_short = rolling_sum(block, short)
+        np.divide(acc_short, float(short), out=acc_short)
+        acc_long = rolling_sum(block, long)
+        np.divide(acc_long, float(long), out=acc_long)
+        np.divide(acc_short, acc_long, out=acc_short)
+        out[:, c0:c1] = acc_short.astype(np.float32)
+        del acc_short, acc_long
     return out
 
 
 def _rs_raw(close: np.ndarray, weights: dict[int, float]) -> np.ndarray:
-    """RS_raw(t) = Σ w_k · (C_t / C_{t−k} − 1)，float64；任一窗口缺失则为 NaN。"""
+    """RS_raw(t) = Σ w_k · (C_t / C_{t−k} − 1)，float64；任一窗口缺失则为 NaN。
+
+    按列分块计算（``part`` 只在块内分配）；逐元素公式不变，结果逐位一致。
+    """
     T, N = close.shape
     total = np.zeros((T, N), dtype=np.float64)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -222,11 +188,13 @@ def _rs_raw(close: np.ndarray, weights: dict[int, float]) -> np.ndarray:
                 raise ValueError(f"RS_WEIGHTS 的窗口必须为正数：{k}")
             if step >= T:
                 return np.full((T, N), np.nan, dtype=np.float64)
-            part = np.full((T, N), np.nan, dtype=np.float32)
-            np.divide(close[step:], close[:-step], out=part[step:])
-            part[step:] -= 1.0
-            total += float(weight) * part
-            del part
+            for c0, c1 in _col_chunks(T, N):
+                block = close[:, c0:c1]
+                part = np.full((T, c1 - c0), np.nan, dtype=np.float32)
+                np.divide(block[step:], block[:-step], out=part[step:])
+                part[step:] -= 1.0
+                total[:, c0:c1] += float(weight) * part
+                del part
     return total
 
 
@@ -290,6 +258,8 @@ class Features:
     ma_trend: np.ndarray
     range_52w: np.ndarray
     liquid: np.ndarray
+    # 共用指标缓存（STRATEGIES §4）：键是策略的 min_listed，由 strategies.indicators.get_shared 填充
+    shared_cache: dict = field(default_factory=dict, repr=False)
 
 
 def _ma_trend(close: np.ndarray, ma50: np.ndarray, ma200: np.ndarray, sp: StrategyParams) -> np.ndarray:
@@ -310,20 +280,31 @@ def _true_range(high: np.ndarray, low: np.ndarray, close: np.ndarray) -> np.ndar
     prev[0] = np.nan
     prev[1:] = close[:-1]
     tr = np.maximum(high, prev)
-    tr -= np.minimum(low, prev)
+    np.minimum(low, prev, out=prev)  # 就地取 min，省掉一份整表临时数组
+    tr -= prev
     del prev
     return tr
 
 
 def _vol_ratio(volume: np.ndarray, sp: StrategyParams) -> np.ndarray:
-    """量比 = mean(V[t−VOL_SHORT+1 .. t]) / mean(V[t−VOL_LONG+1 .. t])（float32）。"""
-    short = rolling_sum(volume, sp.VOL_SHORT)
-    np.divide(short, float(sp.VOL_SHORT), out=short)
-    long = rolling_sum(volume, sp.VOL_LONG)
-    np.divide(long, float(sp.VOL_LONG), out=long)
-    np.divide(short, long, out=short)
-    out = short.astype(np.float32)
-    del short, long
+    """量比 = mean(V[t−VOL_SHORT+1 .. t]) / mean(V[t−VOL_LONG+1 .. t])（float32）。
+
+    按列分块计算（避免两份 float64 的滚动和同时占满整表）；逐元素公式不变，结果逐位一致。
+    """
+    T, N = volume.shape
+    short_w, long_w = int(sp.VOL_SHORT), int(sp.VOL_LONG)
+    out = np.full((T, N), np.nan, dtype=np.float32)
+    if T < long_w:
+        return out
+    for c0, c1 in _col_chunks(T, N):
+        block = volume[:, c0:c1]
+        acc_short = rolling_sum(block, short_w)
+        np.divide(acc_short, float(short_w), out=acc_short)
+        acc_long = rolling_sum(block, long_w)
+        np.divide(acc_long, float(long_w), out=acc_long)
+        np.divide(acc_short, acc_long, out=acc_short)
+        out[:, c0:c1] = acc_short.astype(np.float32)
+        del acc_short, acc_long
     return out
 
 
@@ -339,46 +320,66 @@ def _eligible(
 
 
 def _traded_all(traded: np.ndarray, w: int) -> np.ndarray:
-    """近 w 个交易日每天都有成交（窗口内数据不足为 False）。"""
-    flags = traded.astype(np.float32)
-    lowest = rolling_min(flags, w)
-    out = lowest >= 1.0
-    del flags, lowest
+    """近 w 个交易日每天都有成交（窗口内数据不足为 False）。按列分块，避免整表 float64 临时数组。"""
+    T, N = traded.shape
+    out = np.zeros((T, N), dtype=bool)
+    if T < int(w):
+        return out
+    for c0, c1 in _col_chunks(T, N):
+        lowest = rolling_min(traded[:, c0:c1], w)  # 直接传 bool：滚动函数按 0/1 累加
+        out[:, c0:c1] = lowest >= 1.0
+        del lowest
     return out
 
 
 def _yizi_clean(lim: np.ndarray, w: int) -> np.ndarray:
-    """近 w 个交易日没有一字涨停或一字跌停（lim bit0 = 一字涨停，bit1 = 一字跌停）。"""
-    flags = ((lim & np.uint8(3)) != 0).astype(np.float32)
-    hit = rolling_max(flags, w)
-    out = hit <= 0.0
-    del flags, hit
+    """近 w 个交易日没有一字涨停或一字跌停（lim bit0 = 一字涨停，bit1 = 一字跌停）。按列分块计算。"""
+    T, N = lim.shape
+    out = np.zeros((T, N), dtype=bool)
+    if T < int(w):
+        return out
+    for c0, c1 in _col_chunks(T, N):
+        hit = rolling_max((lim[:, c0:c1] & np.uint8(3)) != 0, w)
+        out[:, c0:c1] = hit <= 0.0
+        del hit
     return out
 
 
 def _range_52w(close: np.ndarray, high: np.ndarray, low: np.ndarray, sp: StrategyParams) -> np.ndarray:
-    """``C ≥ LOW_52W_MULT·L240`` 且 ``C ≥ HIGH_52W_MULT·H240``。"""
+    """``C ≥ LOW_52W_MULT·L240`` 且 ``C ≥ HIGH_52W_MULT·H240``。按列分块计算。"""
+    T, N = close.shape
     window = int(sp.LOOKBACK_52W)
-    top = rolling_max(high, window).astype(np.float32)
-    out = close >= np.float32(sp.HIGH_52W_MULT) * top
-    del top
-    bottom = rolling_min(low, window).astype(np.float32)
-    out &= close >= np.float32(sp.LOW_52W_MULT) * bottom
-    del bottom
+    out = np.zeros((T, N), dtype=bool)
+    if T < window:
+        return out
+    for c0, c1 in _col_chunks(T, N):
+        close_b = close[:, c0:c1]
+        top = rolling_max(high[:, c0:c1], window).astype(np.float32)
+        part = close_b >= np.float32(sp.HIGH_52W_MULT) * top
+        del top
+        bottom = rolling_min(low[:, c0:c1], window).astype(np.float32)
+        part &= close_b >= np.float32(sp.LOW_52W_MULT) * bottom
+        del bottom
+        out[:, c0:c1] = part
     return out
 
 
 def _liquidity(amount: np.ndarray, close_raw: np.ndarray, sp: StrategyParams) -> np.ndarray:
-    """流动性：20 日最小成交额、20 日平均成交额达标，且不复权收盘价 ≥ MIN_PRICE（元）。"""
+    """流动性：20 日最小成交额、20 日平均成交额达标，且不复权收盘价 ≥ MIN_PRICE（元）。按列分块计算。"""
+    T, N = amount.shape
     window = _AMOUNT_WINDOW
-    min_day = rolling_min(amount, window)
-    out = min_day >= float(sp.MIN_DAY_AMOUNT_20)
-    del min_day
-    avg = rolling_sum(amount, window)
-    np.divide(avg, float(window), out=avg)
-    out &= avg >= float(sp.MIN_AVG_AMOUNT_20)
-    del avg
-    out &= close_raw >= int(round(float(sp.MIN_PRICE) * 100.0))
+    out = np.zeros((T, N), dtype=bool)
+    for c0, c1 in _col_chunks(T, N):
+        block = amount[:, c0:c1]
+        min_day = rolling_min(block, window)
+        part = min_day >= float(sp.MIN_DAY_AMOUNT_20)
+        del min_day
+        avg = rolling_sum(block, window)
+        np.divide(avg, float(window), out=avg)
+        part &= avg >= float(sp.MIN_AVG_AMOUNT_20)
+        del avg
+        part &= close_raw[:, c0:c1] >= int(round(float(sp.MIN_PRICE) * 100.0))
+        out[:, c0:c1] = part
     return out
 
 
@@ -398,23 +399,24 @@ def compute_features(panel, sp: StrategyParams) -> Features:
     listed = np.asarray(panel.listed_days)
     codes = np.asarray(panel.codes)
     with np.errstate(divide="ignore", invalid="ignore"):
-        ma50 = _rolling_mean(close, sp.MA_FAST)
-        ma200 = _rolling_mean(close, sp.MA_SLOW)
-        ma_trend = _ma_trend(close, ma50, ma200, sp)
+        # 先算临时占内存大的（滚动 max/min 的整表 float64 结果），再算持久特征，压低峰值
+        eligible = _eligible(codes, traded, is_st, listed, sp)
+        traded_60 = _traded_all(traded, int(sp.SUSPEND_LOOKBACK))
+        clean = _yizi_clean(np.asarray(panel.lim, dtype=np.uint8), int(sp.YIZI_LOOKBACK))
+        range_52w = _range_52w(close, high, low, sp)
+        liquid = _liquidity(amount, np.asarray(panel.close_raw), sp)
+        rs = _rs_raw(close, sp.RS_WEIGHTS)
+        rs_pct = _rs_percentile(rs, eligible)
+        del rs
         tr = _true_range(high, low, close)
         atr50_pct = _atr_pct(tr, sp.ATR_LONG, close)
         atr_ratio = _atr_ratio(tr, sp.ATR_SHORT, sp.ATR_LONG)
         atr20_pct = _atr_pct(tr, ATR_STOP_WINDOW, close)
         del tr
+        ma50 = _rolling_mean(close, sp.MA_FAST)
+        ma200 = _rolling_mean(close, sp.MA_SLOW)
+        ma_trend = _ma_trend(close, ma50, ma200, sp)
         vol_ratio = _vol_ratio(volume, sp)
-        eligible = _eligible(codes, traded, is_st, listed, sp)
-        rs = _rs_raw(close, sp.RS_WEIGHTS)
-        rs_pct = _rs_percentile(rs, eligible)
-        del rs
-        traded_60 = _traded_all(traded, int(sp.SUSPEND_LOOKBACK))
-        clean = _yizi_clean(np.asarray(panel.lim, dtype=np.uint8), int(sp.YIZI_LOOKBACK))
-        range_52w = _range_52w(close, high, low, sp)
-        liquid = _liquidity(amount, np.asarray(panel.close_raw), sp)
     del high, low, volume, amount, traded, is_st, listed
     return Features(
         dates=np.asarray(panel.dates),
@@ -439,460 +441,10 @@ def compute_features(panel, sp: StrategyParams) -> Features:
 def prefilter(f: Features, panel, sp: StrategyParams) -> np.ndarray:
     """§4.3 第一阶段向量化预筛 → T×N bool（NaN 参与的比较一律为 False）。
 
-    ``panel`` 参数按 §8 契约保留（为后续任务可能的扩展），当前不使用。
+    薄封装：实际逻辑在 ``strategies/vcp.py`` 的 ``vcp_prefilter``（X1 的迁移）。
     """
     del panel  # 预筛所需信息都已在 Features 里
-    mask = f.eligible & f.traded_60 & f.ma_trend & f.range_52w & f.liquid & f.clean
-    mask &= f.rs_pct >= np.float32(sp.RS_MIN_PCT)
-    mask &= f.atr_ratio <= np.float32(sp.ATR_RATIO_MAX)
-    mask &= f.vol_ratio <= np.float32(sp.VOL_RATIO_MAX)
-    return mask
-
-
-
-# ---------------------------------------------------------------------------
-# §4.4 ZigZag 拐点与 VCP 判定（T10）
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class VcpPattern:
-    """VCP 判定结果（§4.4）。
-
-    ``depths`` 为小数（0.24 表示 24%）；``pivots_idx`` 是收缩拐点在窗口中的下标（H、L 依次排列）。
-    """
-
-    pivot: float
-    last_low: float
-    depths: list[float]
-    n_contractions: int
-    base_len: int
-    delta: float
-    pivots_idx: list[int] = field(default_factory=list)
-
-
-def zigzag(
-    h: np.ndarray, l: np.ndarray, delta: float
-) -> tuple[list[tuple[str, int, float]], int, tuple | None]:
-    """幅度确认的 ZigZag 拐点（§4.4；只看过去，O(n)）。
-
-    返回 ``(pivots, direction, tentative)``：``pivots`` 是已确认的 ``(kind, idx, price)``，
-    ``kind`` ∈ {'H','L'}；``direction`` ∈ {-1, 0, +1} 为当前走势方向；
-    ``tentative`` 是尚未确认的极值 ``('H'|'L', idx)`` 或 None。已确认的拐点不会被后续 K 线改写。
-    """
-    if not (float(delta) > 0.0):
-        raise ValueError(f"delta 必须 > 0：{delta}")
-    hh = np.asarray(h, dtype=np.float64)
-    ll = np.asarray(l, dtype=np.float64)
-    if hh.ndim != 1 or ll.ndim != 1 or hh.shape != ll.shape:
-        raise ValueError("h / l 必须是等长一维数组")
-    d = float(delta)
-    pivots: list[tuple[str, int, float]] = []
-    direction = 0
-    hi = lo = 0
-    for i in range(1, hh.size):
-        if direction == 0:
-            if hh[i] > hh[hi]:
-                hi = i
-            if ll[i] < ll[lo]:
-                lo = i
-            if hh[hi] >= ll[lo] * (1.0 + d) and lo < hi:
-                pivots.append(("L", lo, float(ll[lo])))
-                direction = 1
-            elif ll[lo] <= hh[hi] * (1.0 - d) and hi < lo:
-                pivots.append(("H", hi, float(hh[hi])))
-                direction = -1
-        elif direction == 1:  # 上升段：同一根 K 线先延伸、后判断反转
-            if hh[i] > hh[hi]:
-                hi = i
-            elif ll[i] <= hh[hi] * (1.0 - d):
-                pivots.append(("H", hi, float(hh[hi])))
-                direction = -1
-                lo = i
-        else:  # 下降段：寻找波谷
-            if ll[i] < ll[lo]:
-                lo = i
-            elif hh[i] >= ll[lo] * (1.0 + d):
-                pivots.append(("L", lo, float(ll[lo])))
-                direction = 1
-                hi = i
-    tentative = None
-    if direction == 1:
-        tentative = ("H", hi)
-    elif direction == -1:
-        tentative = ("L", lo)
-    return pivots, direction, tentative
-
-
-def _vcp_window(h, l, c, v, sp: StrategyParams) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
-    """取窗口（固定 ``VCP_WINDOW`` 根，多于窗口时取最后一段）并检查 NaN；返回 (h, l, c, v, reason)。"""
-    arrays = [np.asarray(arr, dtype=np.float64) for arr in (h, l, c, v)]
-    if any(arr.ndim != 1 for arr in arrays) or len({arr.size for arr in arrays}) != 1:
-        raise ValueError("detect_vcp 需要等长一维的 h / l / c / v")
-    w = int(sp.VCP_WINDOW)
-    if arrays[0].size < w:
-        return arrays[0], arrays[1], arrays[2], arrays[3], f"窗口不足 {w} 根"
-    hh, ll, cc, vv = (arr[-w:] for arr in arrays)
-    if not all(np.isfinite(arr).all() for arr in (hh, ll, cc, vv)):
-        return hh, ll, cc, vv, "窗口内有 NaN"
-    return hh, ll, cc, vv, ""
-
-
-def _vcp_delta(atr50_pct: float, sp: StrategyParams) -> float:
-    """δ = clip(ZZ_ATR_MULT × ATR50 / C, ZZ_MIN, ZZ_MAX)；ATR 非法时返回 0。"""
-    atr = float(atr50_pct)
-    if not np.isfinite(atr):
-        return 0.0
-    return float(min(max(float(sp.ZZ_ATR_MULT) * atr, float(sp.ZZ_MIN)), float(sp.ZZ_MAX)))
-
-
-
-def _vcp_contractions(
-    pivots: list[tuple[str, int, float]],
-    direction: int,
-    tentative: tuple | None,
-    hh: np.ndarray,
-    ll: np.ndarray,
-    p1_idx: int,
-    sp: StrategyParams,
-    *,
-    include_tail: bool,
-) -> list[tuple[tuple[str, int, float], tuple[str, int, float]]]:
-    """从 P1 开始依次配对 (H_i → 其后第一个 L_i)；``include_tail=True`` 时把末尾未完成的一段也补上。
-
-    末尾未完成的一段 = 「最后的高点 → 之后的最低价」：
-    - 最后一个已确认拐点是 'H'（处于下降段）：该 H 之后的低点可能还没被 δ 确认；
-    - 仍处上升段（``tentative`` 是未确认的高点）：该高点之后的低点，可以识别幅度小于 δ 的最后一次收缩。
-    补上的那一段同样要求高点之后至少有 ``LAST_CONTRACTION_MIN_BARS`` 根 K 线。
-    """
-    k0 = next(i for i, item in enumerate(pivots) if item[0] == "H" and item[1] == p1_idx)
-    seq: list[tuple[tuple[str, int, float], tuple[str, int, float]]] = []
-    i = k0
-    while i + 1 < len(pivots) and pivots[i][0] == "H" and pivots[i + 1][0] == "L":
-        seq.append((pivots[i], pivots[i + 1]))
-        i += 2
-    if not include_tail:
-        return seq
-    tail: tuple[int, float] | None = None
-    if i < len(pivots) and pivots[i][0] == "H":
-        tail = (pivots[i][1], pivots[i][2])
-    elif direction == 1 and tentative is not None and tentative[0] == "H":
-        tail = (int(tentative[1]), float(hh[tentative[1]]))
-    if tail is None:
-        return seq
-    h_idx, h_price = tail
-    if ll.size - 1 - h_idx < int(sp.LAST_CONTRACTION_MIN_BARS):
-        return seq
-    low_idx = h_idx + 1 + int(np.argmin(ll[h_idx + 1 :]))
-    if float(ll[low_idx]) < h_price:
-        seq.append((("H", h_idx, h_price), ("L", low_idx, float(ll[low_idx]))))
-    return seq
-
-
-def _vcp_metrics(
-    seq: list[tuple[tuple[str, int, float], tuple[str, int, float]]]
-) -> tuple[list[float], list[float], list[float]]:
-    """由收缩配对算出 (每次回撤 d_i, 每次低点 L_i, 每次高点 H_i)。"""
-    highs = [pair[0][2] for pair in seq]
-    lows = [pair[1][2] for pair in seq]
-    depths = [1.0 - lows[i] / highs[i] for i in range(len(seq))]
-    return depths, lows, highs
-
-
-def _vcp_evaluate(
-    seq: list[tuple[tuple[str, int, float], tuple[str, int, float]]],
-    hh: np.ndarray,
-    cc: np.ndarray,
-    vv: np.ndarray,
-    p1_price: float,
-    sp: StrategyParams,
-) -> tuple[list[float], list[float], list[float], str]:
-    """校验 §4.4 第 5 步 a–h 的全部条件；返回 (depths, lows, highs, reason)，reason 为空表示通过。"""
-    n = cc.size
-    n_c = len(seq)
-    if n_c < int(sp.N_CONTRACTIONS_MIN):
-        return [], [], [], f"收缩次数不足（{n_c} 次）"
-    if n_c > int(sp.N_CONTRACTIONS_MAX):
-        return [], [], [], f"收缩次数过多（{n_c} 次）"
-    depths, lows, highs = _vcp_metrics(seq)
-    first, last = depths[0], depths[-1]
-    if not float(sp.D1_MIN) <= first <= float(sp.D1_MAX):
-        return [], [], [], (
-            f"第一次回撤 {first * 100:.1f}% 超出范围"
-            f"（{sp.D1_MIN * 100:.0f}%–{sp.D1_MAX * 100:.0f}%）"
-        )
-    for i in range(1, n_c):
-        if depths[i] > float(sp.DECAY_MAX) * depths[i - 1]:
-            return [], [], [], (
-                f"收缩未递减（第 {i + 1} 次 {depths[i] * 100:.1f}% > 上一次的 {sp.DECAY_MAX * 100:.0f}%）"
-            )
-    for i in range(1, n_c):
-        if lows[i] < lows[i - 1] * (1.0 - float(sp.HIGHER_LOW_TOL)):
-            return [], [], [], (
-                f"低点下移（第 {i + 1} 次低点 {lows[i]:.2f} 低于上一次 {lows[i - 1]:.2f}）"
-            )
-    if last > float(sp.LAST_VS_FIRST_MAX) * first:
-        return [], [], [], (
-            f"最后一次回撤 {last * 100:.1f}% 大于第一次的 {sp.LAST_VS_FIRST_MAX * 100:.0f}%"
-        )
-    if not float(sp.DLAST_MIN) <= last <= float(sp.DLAST_MAX):
-        return [], [], [], (
-            f"最后一次回撤 {last * 100:.1f}% 超出范围"
-            f"（{sp.DLAST_MIN * 100:.0f}%–{sp.DLAST_MAX * 100:.0f}%）"
-        )
-    pivot = highs[-1]
-    if pivot < float(sp.PIVOT_MIN_OF_BASE) * p1_price:
-        return [], [], [], f"枢轴 {pivot:.2f} 低于基底高点的 {sp.PIVOT_MIN_OF_BASE * 100:.0f}%"
-    last_low_idx = seq[-1][1][1]
-    after_high = float(hh[last_low_idx + 1 :].max()) if last_low_idx + 1 < n else float("-inf")
-    cur = float(cc[-1])
-    if after_high > pivot or cur > pivot:
-        return [], [], [], "已突破枢轴"
-    if (pivot - cur) / pivot > float(sp.PIVOT_MAX_DIST):
-        return [], [], [], (
-            f"收盘价距枢轴 {(pivot - cur) / pivot * 100:.1f}% 超过 {sp.PIVOT_MAX_DIST * 100:.0f}%"
-        )
-    first_vol = float(vv[seq[0][0][1] : seq[0][1][1] + 1].mean())
-    last_vol = float(vv[seq[-1][0][1] : seq[-1][1][1] + 1].mean())
-    if not last_vol < first_vol:
-        return [], [], [], "最后一次收缩的均量未低于第一次"
-    return depths, lows, highs, ""
-
-
-
-def _vcp_build(
-    seq: list[tuple[tuple[str, int, float], tuple[str, int, float]]],
-    hh: np.ndarray,
-    cc: np.ndarray,
-    vv: np.ndarray,
-    p1_idx: int,
-    p1_price: float,
-    delta: float,
-    sp: StrategyParams,
-) -> tuple[VcpPattern | None, str]:
-    """对给定的收缩序列执行 §4.4 的全部判定并构造 ``VcpPattern``。"""
-    if not seq:
-        return None, "收缩次数不足（0 次）"
-    depths, lows, _, reason = _vcp_evaluate(seq, hh, cc, vv, p1_price, sp)
-    if reason:
-        return None, reason
-    pivots_idx: list[int] = []
-    for high_p, low_p in seq:
-        pivots_idx.extend([int(high_p[1]), int(low_p[1])])
-    pattern = VcpPattern(
-        pivot=float(seq[-1][0][2]),
-        last_low=float(lows[-1]),
-        depths=[float(x) for x in depths],
-        n_contractions=len(seq),
-        base_len=int(cc.size - p1_idx),
-        delta=float(delta),
-        pivots_idx=pivots_idx,
-    )
-    return pattern, ""
-
-
-def detect_vcp_detail(h, l, c, v, atr50_pct: float, sp: StrategyParams) -> tuple[VcpPattern | None, str]:
-    """§4.4 的 VCP 判定：返回 ``(pattern, reason)``。
-
-    通过时 ``reason`` 为空字符串；不通过时 ``pattern`` 为 None，``reason`` 是拒绝原因
-    （空仓日的推送与测试都依赖这些原因文字）。所有条件都是比值，与价格尺度无关。
-
-    先用「已确认的成对收缩」判定；不通过时再把末尾未完成的一段（可能小于 δ）作为最后一次收缩
-    重新判定。这样既不会把收缩结束后的轻微回落当成新的收缩，也能识别幅度小于 δ 的最后一次收缩。
-    """
-    hh, ll, cc, vv, reason = _vcp_window(h, l, c, v, sp)
-    if reason:
-        return None, reason
-    delta = _vcp_delta(atr50_pct, sp)
-    if delta <= 0.0:
-        return None, "ATR 无效"
-    n = cc.size
-    pivots, direction, tentative = zigzag(hh, ll, delta)
-    lo_idx, hi_idx = n - int(sp.BASE_MAX), n - int(sp.BASE_MIN)
-    highs = [(idx, price) for kind, idx, price in pivots if kind == "H" and lo_idx <= idx <= hi_idx]
-    if not highs:
-        return None, "基底窗口内没有已确认的高点"
-    p1_idx, p1_price = max(highs, key=lambda item: (item[1], -item[0]))
-    if p1_idx + 1 < n and float(hh[p1_idx + 1 :].max()) > p1_price:
-        return None, "价格已创新高，不是基底"
-    pairs = _vcp_contractions(pivots, direction, tentative, hh, ll, p1_idx, sp, include_tail=False)
-    pattern, tail_reason = _vcp_build(pairs, hh, cc, vv, p1_idx, p1_price, delta, sp)
-    if pattern is not None:
-        return pattern, ""
-    with_tail = _vcp_contractions(pivots, direction, tentative, hh, ll, p1_idx, sp, include_tail=True)
-    if len(with_tail) > len(pairs):
-        pattern, reason2 = _vcp_build(with_tail, hh, cc, vv, p1_idx, p1_price, delta, sp)
-        if pattern is not None:
-            return pattern, ""
-        return None, reason2
-    return None, tail_reason
-
-
-def detect_vcp(h, l, c, v, atr50_pct: float, sp: StrategyParams) -> VcpPattern | None:
-    """§4.4 的 VCP 判定：通过返回 ``VcpPattern``，否则返回 None（原因见 ``detect_vcp_detail``）。"""
-    pattern, _ = detect_vcp_detail(h, l, c, v, atr50_pct, sp)
-    return pattern
-
-
-
-# ---------------------------------------------------------------------------
-# §4.5 条件单参数与参考股数（T11）
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class OrderPlan:
-    """§4.5 条件单参数（价格单位：元；比例字段为小数，0.054 表示 5.4%）。
-
-    ``ref_loss`` / ``one_lot_risk`` 都是止损亏损（含往返费用）；``est_roundtrip_fee`` 是参考股数
-    （为 0 时按 1 手）的往返费用，``fee_pct`` 是它占买入金额的比例。
-    """
-
-    trigger: float
-    buy_limit: float
-    stop: float
-    stop_pct: float
-    ref_shares: int
-    ref_loss: float
-    est_roundtrip_fee: float
-    fee_pct: float
-    one_lot_cost: float
-    one_lot_risk: float
-    one_lot_risk_pct: float
-    limit_up_next: float
-    notes: list[str] = field(default_factory=list)
-
-
-@dataclass
-class Reject:
-    """被拒绝的信号（§4.5、§4.8）：``reason`` 为原因；``scan`` 中附带 code / name / rs_pct。"""
-
-    reason: str
-    code: int = 0
-    name: str = ""
-    rs_pct: float = float("nan")
-
-
-def _cents(x: float) -> int:
-    """价格（元）→ 整数分（N4：价格换算到分后在整数域比较）。"""
-    return int(round(float(x) * 100.0))
-
-
-def _stop_loss(buy_limit: float, stop: float, shares: int, date: int, bp: BacktestParams) -> float:
-    """``shares`` 股的止损亏损（含往返费用，§4.5 的 loss(n)）；``shares ≤ 0`` 时为 0。"""
-    qty = int(shares)
-    if qty <= 0:
-        return 0.0
-    return qty * (float(buy_limit) - float(stop)) + roundtrip_cost(buy_limit, stop, qty, date, bp)
-
-
-def position_size(
-    buy_limit: float,
-    stop: float,
-    equity: float,
-    cash: float,
-    mult: float,
-    rp: RiskParams,
-    bp: BacktestParams,
-    date: int,
-) -> int:
-    """参考股数（§4.5；实盘与回测共用），返回 100 的整数倍，可能为 0。
-
-    - 风险预算 = ``equity × RISK_PCT × mult``，按止损亏损（含往返费用）向下取整到 100 股；
-    - 不足 1 手但 1 手止损亏损 ≤ ``equity × ONE_LOT_RISK_CAP × mult`` 时给 1 手（上限同步乘闸门系数）；
-    - 单只仓位不超过 ``MAX_POSITION_PCT``；现金按实际买入费用（含最低佣金）检查。
-    """
-    limit = float(buy_limit)
-    stop_p = float(stop)
-    per_share = limit - stop_p
-    if per_share <= 0.0 or float(equity) <= 0.0 or float(mult) <= 0.0:
-        return 0
-    budget = float(equity) * float(rp.RISK_PCT) * float(mult)
-    shares = int(math.floor(budget / per_share / 100.0)) * 100
-    while shares > 0 and _stop_loss(limit, stop_p, shares, date, bp) > budget:
-        shares -= 100
-    cap = float(equity) * float(rp.ONE_LOT_RISK_CAP) * float(mult)
-    if shares == 0 and _stop_loss(limit, stop_p, 100, date, bp) <= cap:
-        shares = 100
-    max_by_pct = int(math.floor(float(equity) * float(rp.MAX_POSITION_PCT) / limit / 100.0)) * 100
-    shares = min(shares, max_by_pct)
-    while shares > 0 and shares * limit + trade_cost(shares * limit, "buy", date, bp) > float(cash):
-        shares -= 100
-    return max(shares, 0)
-
-
-
-def build_order(
-    pat,
-    close_raw_cents: int,
-    atr20_q: float,
-    scale: float,
-    rp: RiskParams,
-    bp: BacktestParams,
-    date: int,
-    capital: float,
-    regime_mult: float,
-) -> OrderPlan | Reject:
-    """§4.5 条件单参数：返回 ``OrderPlan`` 或 ``Reject``。
-
-    ``scale = 1 / G_t`` 把后复权价换算成 t 日实际价格；``atr20_q`` 是同一尺度下的 20 日 ATR（元）。
-    所有价格为整数分（N4），输出满足 ``stop < trigger ≤ buy_limit ≤ limit_up_next`` 且 ``stop > down_next``。
-    """
-    if pat is None:
-        raise ValueError("build_order 需要 VcpPattern")
-    if not (float(scale) > 0.0):
-        raise ValueError(f"scale 必须 > 0：{scale}")
-    anchor = float(scale)  # scale = 1 / G_t：P^h → t 日实际价格
-    pct = int(rp.LIMIT_PCT)
-    tick = float(rp.TRIGGER_TICK)  # 最小价位 0.01 元
-    up_next_c = limit_up_cents(int(close_raw_cents), pct)
-    down_next_c = limit_down_cents(int(close_raw_cents), pct)
-    up_next = up_next_c / 100.0
-    down_next = down_next_c / 100.0
-    pivot_q = float(pat.pivot) * anchor
-    low_q = float(pat.last_low) * anchor
-    trigger = floor_tick(pivot_q) + tick
-    if _cents(trigger) >= up_next_c:
-        return Reject("突破需涨停")
-    buy_limit = min(floor_tick(trigger * float(rp.BUY_LIMIT_MULT)), up_next)
-    stop = max(
-        floor_tick(low_q) - tick,
-        floor_tick(trigger - float(rp.ATR_STOP_MULT) * float(atr20_q)),
-    )
-    stop = min(stop, floor_tick(buy_limit * (1.0 - float(rp.MIN_STOP_PCT))))
-    stop = max(stop, ceil_tick(buy_limit * (1.0 - float(rp.MAX_STOP_PCT))))
-    trigger, buy_limit, stop = round(trigger, 2), round(buy_limit, 2), round(stop, 2)  # 去掉浮点噪声
-    trigger_c, buy_c, stop_c = _cents(trigger), _cents(buy_limit), _cents(stop)
-    if not (stop_c < trigger_c <= buy_c <= up_next_c) or stop_c <= down_next_c:
-        raise AssertionError(
-            f"条件单价格不满足约束：stop={stop_c} trigger={trigger_c} buy={buy_c} "
-            f"limit_up={up_next_c} limit_down={down_next_c}"
-        )
-    if rp.EXCLUDE_UNAFFORDABLE and 100.0 * buy_limit > float(capital):
-        return Reject("1 手金额超过本金")
-    shares = position_size(
-        buy_limit, stop, equity=capital, cash=capital, mult=regime_mult, rp=rp, bp=bp, date=int(date)
-    )
-    lot_qty = 100 if shares <= 0 else int(shares)
-    fee = roundtrip_cost(buy_limit, buy_limit, lot_qty, date, bp)
-    fee_base = buy_limit * lot_qty
-    one_lot_risk = _stop_loss(buy_limit, stop, 100, date, bp)
-    return OrderPlan(
-        trigger=trigger,
-        buy_limit=buy_limit,
-        stop=stop,
-        stop_pct=(buy_limit - stop) / buy_limit,
-        ref_shares=int(shares),
-        ref_loss=_stop_loss(buy_limit, stop, shares, date, bp),
-        est_roundtrip_fee=fee,
-        fee_pct=(fee / fee_base) if fee_base > 0 else 0.0,
-        one_lot_cost=100.0 * buy_limit,
-        one_lot_risk=one_lot_risk,
-        one_lot_risk_pct=(one_lot_risk / float(capital)) if float(capital) > 0 else 0.0,
-        limit_up_next=up_next,
-        notes=[],
-    )
-
+    return vcp_prefilter(f, sp)
 
 
 # ---------------------------------------------------------------------------
@@ -927,11 +479,32 @@ class Candidate:
 
 
 @dataclass
+class ScanSection:
+    """一个已启用策略的扫描分节（STRATEGIES §2.6）：策略名、验证状态、闸门系数、候选股。
+
+    ``status`` 取自 ``reports/strategies/STATUS.json``（由调用方通过 ``statuses`` 传入；
+    空字符串表示还没有验证记录）。``entry_type`` 是入场类型（决定推送里的条件单写法）。
+    """
+
+    name: str
+    label: str
+    status: str
+    regime: RegimeState
+    funnel: dict
+    candidates: list[Candidate]
+    compact_list: list
+    rejects: list
+    entry_type: str = ENTRY_BREAK_ABOVE
+    versions_tested: int = 0  # §6.3：推送 / 报告中显示已测试的版本数（0 表示还没有验证记录）
+
+
+@dataclass
 class ScanResult:
     """实盘扫描结果（§4.8）。
 
     ``next_date`` 由调用方（main.py / ``annotate_next_day_ex``）填写：``vcp_engine`` 不做 I/O，
-    ``scan`` 不读交易日历，这里固定为 0。
+    ``scan`` 不读交易日历，这里固定为 0。``sections`` 是每个已启用策略的分节（§2.6）；
+    只启用 VCP 时顶层字段与分节完全相同（保持既有推送格式）。
     """
 
     date: int
@@ -941,6 +514,7 @@ class ScanResult:
     candidates: list[Candidate]
     compact_list: list
     rejects: list
+    sections: list[ScanSection] = field(default_factory=list)
 
 
 def _breadth_row(f: Features, t: int) -> float:
@@ -958,35 +532,20 @@ def _normal_regime(date: int, breadth: float) -> RegimeState:
 
 
 def _score(rs_pct: float, d_last: float, vol_ratio: float, sp: StrategyParams) -> float:
-    """§4.7 评分：0.5·RS/100 + 0.25·(1 − d_last/DLAST_MAX) + 0.25·(1 − 量比/VOL_RATIO_MAX)。"""
-    return (
-        0.5 * float(rs_pct) / 100.0
-        + 0.25 * (1.0 - float(d_last) / float(sp.DLAST_MAX))
-        + 0.25 * (1.0 - float(vol_ratio) / float(sp.VOL_RATIO_MAX))
-    )
+    """§4.7 评分（薄封装 → ``strategies.vcp.vcp_score``）。"""
+    return vcp_score(rs_pct, d_last, vol_ratio, sp)
 
 
 def _slope(series: np.ndarray, t: int, j: int, back: int) -> float:
     """``series[t, j] / series[t − back, j] − 1``；数据不足或非法时为 NaN。"""
-    if t < back:
-        return float("nan")
-    now, before = float(series[t, j]), float(series[t - back, j])
-    if not (np.isfinite(now) and np.isfinite(before)) or before == 0.0:
-        return float("nan")
-    return now / before - 1.0
+    from strategies.vcp import slope
+
+    return slope(series, t, j, back)
 
 
 def _candidate_metrics(f: Features, t: int, j: int, pat: VcpPattern, sp: StrategyParams) -> dict:
-    """候选股展示用指标（键名与 notifier 的卡片约定一致）。"""
-    cur = float(f.close[t, j])
-    pivot = float(pat.pivot)
-    return {
-        "atr_ratio": float(f.atr_ratio[t, j]),
-        "vol_ratio": float(f.vol_ratio[t, j]),
-        "ma200_slope": _slope(f.ma200, t, j, int(sp.MA_SLOW_RISING_BARS)),
-        "ma50_slope": _slope(f.ma50, t, j, _MA50_SLOPE_BARS),
-        "pivot_dist": (cur - pivot) / pivot,
-    }
+    """候选股展示用指标（薄封装 → ``strategies.vcp.vcp_candidate_metrics``）。"""
+    return vcp_candidate_metrics(f, t, j, pat, sp)
 
 
 
@@ -1041,12 +600,119 @@ def _scan_stock(
     return candidate, "", True
 
 
-def scan(
-    panel, t_idx: int, sp: StrategyParams, rp: RiskParams, capital: float, names: dict[int, str]
-) -> ScanResult:
-    """§4.8 实盘扫描入口（T11：闸门固定为“正常”，T13 接入 ``market_regime``）。
+def _pick_strategies(strategies, sp: StrategyParams) -> list:
+    """把 ``strategies`` 参数（None / 名称列表 / 策略对象列表）解析成策略对象列表。"""
+    if strategies is None:
+        names: list[str] = list(config.ACTIVE_STRATEGIES)
+        objects: list = []
+    else:
+        items = list(strategies)
+        objects = [item for item in items if not isinstance(item, str)]
+        names = [str(item) for item in items if isinstance(item, str)]
+        if objects and names:
+            raise ValueError("strategies 不能同时包含策略名和策略对象")
+    for name in names:
+        if name == "vcp":
+            objects.append(get_strategy("vcp", params=sp))  # 保留调用方传入的 VCP 参数（测试会替换）
+        else:
+            objects.append(get_strategy(name))
+    if not objects:
+        raise ValueError("至少需要一个策略")
+    return objects
 
-    漏斗：合格 → 趋势 → 预筛 → VCP → 条件单，逐级不增（空仓日据此证明系统正常运行）。
+
+def _features_for(panel, strategies: list, sp: StrategyParams):
+    """按策略列表准备特征：有 VCP 时计算完整 Features，否则用轻量替身（只需共用指标）。"""
+    if any(strategy.name == "vcp" for strategy in strategies):
+        return compute_features(panel, sp)
+    return FeatureStub(panel)
+
+
+def _rs_of(feats, strategy, t: int, j: int) -> float:
+    """候选 / 未通过股的 RS 百分位（VCP 用 Features；其他策略用共用指标）。"""
+    if strategy.name == "vcp" and hasattr(feats, "rs_pct"):
+        return float(feats.rs_pct[t, j])
+    for item in (getattr(feats, "shared_cache", None) or {}).values():
+        return float(item.rs_pct[t, j])
+    return float("nan")
+
+
+def _scan_strategy(
+    panel,
+    feats,
+    strategy,
+    t: int,
+    date: int,
+    bp: BacktestParams,
+    rp: RiskParams,
+    capital: float,
+    regime_mult: float,
+    sp: StrategyParams,
+    codes: np.ndarray,
+    name_map: dict,
+) -> tuple[dict, list[Candidate], list[Reject]]:
+    """扫描一个策略在 t 日的候选股（§4.8 / §2.6）：返回 (漏斗, 候选股, 未通过判定)。"""
+    del date, sp
+    steps = strategy.funnel_steps(feats, panel)
+    mask_row = np.asarray(strategy.prefilter(feats, panel))[t]
+    funnel: dict = {str(key): int(np.count_nonzero(np.asarray(mask)[t])) for key, mask in steps}
+    funnel["signal"] = 0
+    funnel["order"] = 0
+    candidates: list[Candidate] = []
+    rejects: list[Reject] = []
+    has_detail = hasattr(strategy, "detect_detail")
+    for j in np.flatnonzero(mask_row):
+        jj = int(j)
+        code = int(codes[jj])
+        name = str(name_map.get(code, "") or "")
+        if has_detail:
+            setup, reason = strategy.detect_detail(panel, feats, jj, t)
+        else:
+            setup = strategy.detect(panel, feats, jj, t)
+            reason = "" if setup is not None else "未通过形态判定"
+        if setup is None:
+            rejects.append(Reject(reason or "未通过形态判定", code=code, name=name, rs_pct=_rs_of(feats, strategy, t, jj)))
+            continue
+        funnel["signal"] += 1
+        plan = strategy.plan(setup, panel, feats, jj, t, rp, bp, float(capital), float(regime_mult))
+        if isinstance(plan, Reject):
+            rejects.append(Reject(plan.reason, code=code, name=name, rs_pct=_rs_of(feats, strategy, t, jj)))
+            continue
+        candidates.append(
+            Candidate(
+                code=code,
+                name=name,
+                score=float(strategy.score(setup, feats, jj, t)),
+                rs_pct=_rs_of(feats, strategy, t, jj),
+                pattern=setup.pattern,
+                plan=plan,
+                metrics=dict(setup.metrics),
+            )
+        )
+    candidates.sort(key=lambda c: (-c.score, c.code))
+    rejects.sort(key=lambda r: (-(r.rs_pct if math.isfinite(r.rs_pct) else -1.0), r.code))
+    funnel["order"] = len(candidates)
+    return funnel, candidates, rejects
+
+
+
+
+
+def scan(
+    panel,
+    t_idx: int,
+    sp: StrategyParams,
+    rp: RiskParams,
+    capital: float,
+    names: dict[int, str],
+    strategies=None,
+    statuses: dict[str, str] | None = None,
+    bp: BacktestParams | None = None,
+    versions: dict[str, int] | None = None,
+) -> ScanResult:
+    """§4.8 实盘扫描入口（§2.6：逐个运行已启用的策略，每个策略一个分节）。
+
+    漏斗：合格 → 趋势 → 预筛 → 形态 → 条件单，逐级不增（空仓日据此证明系统正常运行）。
     候选股的计算不受闸门影响，闸门只改变参考股数和推送标签。
     """
     dates = np.asarray(panel.dates)
@@ -1054,58 +720,60 @@ def scan(
     if not 0 <= t < dates.size:
         raise ValueError(f"t_idx 超出范围：{t}（面板长度 {dates.size}）")
     date = int(dates[t])
-    feats = compute_features(panel, sp)
-    bp = config.BACKTEST
-    regime = market_regime(panel, feats, sp, rp, bp, t, t)[0]
-    mask_row = prefilter(feats, panel, sp)[t]
-    eligible_row = feats.eligible[t]
-    trend_row = (
-        eligible_row
-        & feats.ma_trend[t]
-        & feats.range_52w[t]
-        & (feats.rs_pct[t] >= np.float32(sp.RS_MIN_PCT))
-    )
-    funnel = {
-        "eligible": int(np.count_nonzero(eligible_row)),
-        "trend": int(np.count_nonzero(trend_row)),
-        "prefilter": int(np.count_nonzero(mask_row)),
-        "vcp": 0,
-        "order": 0,
-    }
+    bp = config.BACKTEST if bp is None else bp
+    picked = _pick_strategies(strategies, sp)
+    feats = _features_for(panel, picked, sp)
     codes = np.asarray(panel.codes)
     name_map = names or {}
-    candidates: list[Candidate] = []
-    rejects: list[Reject] = []
-    n_vcp = 0
-    for j in np.flatnonzero(mask_row):
-        jj = int(j)
-        code = int(codes[jj])
-        name = str(name_map.get(code, "") or "")
-        cand, reason, passed = _scan_stock(
-            feats, panel, t, jj, code, name, date, bp, rp, float(capital), float(regime.mult), sp
-        )
-        if passed:
-            n_vcp += 1
-        if cand is not None:
-            candidates.append(cand)
-        else:
-            rejects.append(Reject(reason, code=code, name=name, rs_pct=float(feats.rs_pct[t, jj])))
-    candidates.sort(key=lambda c: (-c.score, c.code))
-    rejects.sort(key=lambda r: (-(r.rs_pct if math.isfinite(r.rs_pct) else -1.0), r.code))
-    funnel["vcp"] = n_vcp
-    funnel["order"] = len(candidates)
     top_n, compact_n = int(rp.TOP_N), int(rp.COMPACT_N)
-    compact_list = [
-        (c.code, c.name, c.plan.trigger, c.plan.stop) for c in candidates[top_n : top_n + compact_n]
-    ]
+    sections: list[ScanSection] = []
+    for strategy in picked:
+        regime = _regime_for(panel, feats, sp, rp, bp, t, t, strategy)[0]
+        funnel, candidates, rejects = _scan_strategy(
+            panel, feats, strategy, t, date, bp, rp, float(capital), float(regime.mult), sp, codes, name_map
+        )
+        compact_list = [
+            (c.code, c.name, c.plan.trigger, c.plan.stop) for c in candidates[top_n : top_n + compact_n]
+        ]
+        sections.append(
+            ScanSection(
+                name=str(strategy.name),
+                label=str(strategy.label),
+                status=str((statuses or {}).get(strategy.name, "")),
+                regime=regime,
+                funnel=funnel,
+                candidates=candidates,
+                compact_list=compact_list,
+                rejects=rejects,
+                entry_type=str(getattr(strategy, "entry_type", ENTRY_BREAK_ABOVE)),
+                versions_tested=int((versions or {}).get(str(strategy.name), 0) or 0),
+            )
+        )
+    if len(sections) == 1 and sections[0].name == "vcp":
+        sec = sections[0]
+        legacy_funnel = dict(sec.funnel)
+        legacy_funnel["vcp"] = legacy_funnel.pop("signal")
+        return ScanResult(
+            date=date,
+            next_date=0,
+            regime=sec.regime,
+            funnel=legacy_funnel,
+            candidates=sec.candidates,
+            compact_list=sec.compact_list,
+            rejects=sec.rejects,
+            sections=sections,
+        )
+    merged_candidates = [cand for sec in sections for cand in sec.candidates]
+    merged_rejects = [rej for sec in sections for rej in sec.rejects]
     return ScanResult(
         date=date,
         next_date=0,
-        regime=regime,
-        funnel=funnel,
-        candidates=candidates,
-        compact_list=compact_list,
-        rejects=rejects,
+        regime=sections[0].regime,
+        funnel=sections[0].funnel,
+        candidates=merged_candidates,
+        compact_list=[],
+        rejects=merged_rejects,
+        sections=sections,
     )
 
 
@@ -1117,21 +785,35 @@ _LIM_YIZI_UP = 0b00001
 _LIM_YIZI_DOWN = 0b00010
 _LIM_TOUCH_UP = 0b10000
 
+_LIM_CLOSE_UP = 0b00100
+
 REASON_STOP = "止损"  # 初始或保本止损（开盘低于止损价 / 盘中止损）
 REASON_CLOSE_BREAK = "收盘破位"  # 当天卖不出且收盘低于止损价 → 下一个可交易日开盘卖出
 REASON_MA20 = "跌破MA20"
 REASON_MA10 = "跌破MA10"
 REASON_ST = "被ST"
 REASON_FORCE = "强制平仓"
+REASON_TAKE_PROFIT = "止盈"
+REASON_TIME_STOP = "时间止损"
+REASON_DONCHIAN = "跌破新低"
 _STOP_REASONS: tuple[str, ...] = (REASON_STOP, REASON_CLOSE_BREAK)  # 计为止损的离场原因
 EXIT_REASONS: tuple[str, ...] = (
     REASON_STOP,
     REASON_CLOSE_BREAK,
     REASON_MA20,
     REASON_MA10,
+    "跌破MA5",
     REASON_ST,
     REASON_FORCE,
+    REASON_TAKE_PROFIT,
+    REASON_TIME_STOP,
+    REASON_DONCHIAN,
 )
+
+
+def ma_exit_reason(n: int) -> str:
+    """均线离场的原因文字（VCP 的 20 / 10 与旧常量逐字相同）。"""
+    return f"跌破MA{int(n)}"
 
 
 @dataclass
@@ -1150,12 +832,16 @@ class ExitResult:
 
 @dataclass
 class _PlanView:
-    """``simulate_exit`` 的最小输入：触发价 / 限价 / 止损价与本次成交的股数。"""
+    """``simulate_exit`` 的最小输入：触发价 / 限价 / 止损价、股数与（可选的）离场规格。"""
 
     trigger: float
     buy_limit: float
     stop: float
     shares: int = 0
+    exit: ExitSpec | None = None
+    take_profit: float = 0.0
+    entry_type: str = ENTRY_BREAK_ABOVE
+    strategy: str = "vcp"
 
 
 @dataclass
@@ -1177,6 +863,12 @@ class _Position:
     pending: str = ""
     regime_mult: float = 1.0
     buy_limit: float = 0.0
+    spec: ExitSpec | None = None
+    take_profit: float = 0.0
+    time_stop_due: int = -1
+    strategy: str = "vcp"
+    trail_ma: int = 0
+    tight_ma: int = 0
 
 
 def _col_ma(close_col: np.ndarray, w: int) -> np.ndarray:
@@ -1193,8 +885,20 @@ def _plan_shares(plan) -> int:
     return 100
 
 
+def _plan_exit(plan, bp: BacktestParams) -> ExitSpec:
+    """``plan_or_signal`` 的离场规格；没有给出时用 VCP 的默认规格（``BacktestParams``）。"""
+    spec = getattr(plan, "exit", None)
+    return default_exit(bp) if spec is None else spec
+
+
+def _signal_exit(sig, bp: BacktestParams) -> ExitSpec:
+    """信号（字典 / 对象）的离场规格；缺失或不是 ``ExitSpec`` 时用 VCP 默认规格。"""
+    spec = sig.get("exit") if isinstance(sig, dict) else getattr(sig, "exit", None)
+    return spec if isinstance(spec, ExitSpec) else default_exit(bp)
+
+
 def _entry_fill(panel, j: int, t_signal: int, plan, bp: BacktestParams) -> tuple[float, int] | None:
-    """§4.10 入场成交模型：返回 ``(成交价（信号日尺度）, 入场日下标)``，未成交返回 None。"""
+    """§4.10 / §2.3 入场成交模型：返回 ``(成交价（信号日尺度）, 入场日下标)``，未成交返回 None。"""
     dates = np.asarray(panel.dates)
     T = int(dates.size)
     d = int(t_signal) + 1
@@ -1212,6 +916,13 @@ def _entry_fill(panel, j: int, t_signal: int, plan, bp: BacktestParams) -> tuple
     high_q = float(panel.high[d, j]) / g_t
     low_q = float(panel.low[d, j]) / g_t
     trig, buy_limit = float(plan.trigger), float(plan.buy_limit)
+    if str(getattr(plan, "entry_type", ENTRY_BREAK_ABOVE)) == ENTRY_DIP_BELOW:
+        # 回调低吸：开盘价 ≤ 触发价 → 按开盘价成交；否则最低价 ≤ 触发价 → 按触发价加滑点成交
+        if open_q <= trig:
+            return open_q, d
+        if low_q <= trig:
+            return min(trig * (1.0 + float(bp.FILL_SLIPPAGE)), buy_limit), d
+        return None  # 未触发，信号作废
     if high_q < trig:
         return None  # 最高价 < 触发价：未触发，信号作废
     if open_q >= trig:
@@ -1222,16 +933,21 @@ def _entry_fill(panel, j: int, t_signal: int, plan, bp: BacktestParams) -> tuple
         else:
             return None  # 开盘跳空高于限价且最低价未回落
     else:
-        price = min(trig * (1.0 + float(bp.FILL_SLIPPAGE)), buy_limit)
+        # 加滑点后的价格不得超过当天最高价（最高价恰好等于触发价时只能按最高价成交）
+        price = min(trig * (1.0 + float(bp.FILL_SLIPPAGE)), buy_limit, high_q)
     if lim & _LIM_TOUCH_UP:  # 涨停排队：最高价触及涨停且成交价 ≥ 涨停价 × LIMIT_QUEUE_PCT
         up_q = limit_up_cents(int(np.asarray(panel.preclose_raw)[d, j])) * factor / 100.0
         if price >= up_q * float(bp.LIMIT_QUEUE_PCT):
             return None
     return price, d
 
-
 def _step_position(panel, pos: _Position, x: int, bp: BacktestParams) -> tuple[float, str] | None:
-    """第 ``x`` 个交易日（x > 入场日）的离场判断；返回 (成交价, 原因) 或 None（继续持有）。"""
+    """第 ``x`` 个交易日（x > 入场日）的离场判断；返回 (成交价, 原因) 或 None（继续持有）。
+
+    同日处理顺序（§2.4）：1) 前一交易日收盘决定的动作按开盘价卖出；2) 开盘价 ≤ 止损价或
+    ≥ 止盈价按开盘价卖出；3) 盘中同时触及止损与止盈按止损处理，只触及止盈按
+    ``max(最低价, floor_tick(止盈价 × (1 − FILL_SLIPPAGE)))`` 卖出。
+    """
     j = pos.j
     if not bool(np.asarray(panel.traded)[x, j]):
         return None  # 停牌：持有到复牌后第一个交易日
@@ -1243,32 +959,69 @@ def _step_position(panel, pos: _Position, x: int, bp: BacktestParams) -> tuple[f
         return open_q, pos.pending  # 收盘决定的动作：开盘卖出，不论开盘价高低
     if open_q <= pos.stop:
         return open_q, REASON_STOP
+    take_profit = float(pos.take_profit)
+    if take_profit > 0.0 and open_q >= take_profit:
+        return open_q, REASON_TAKE_PROFIT
     if low_q <= pos.stop:
+        # 同一天也触及止盈时按止损处理（日线无法知道先后，取较差的结果）
         return max(low_q, floor_tick(pos.stop * (1.0 - float(bp.FILL_SLIPPAGE)))), REASON_STOP
+    if take_profit > 0.0:
+        high_q = float(panel.high[x, j]) * pos.scale
+        if high_q >= take_profit:
+            return max(low_q, floor_tick(take_profit * (1.0 - float(bp.FILL_SLIPPAGE)))), REASON_TAKE_PROFIT
     return None
 
 
-def _update_position(panel, pos: _Position, x: int, bp: BacktestParams, ma_trail: np.ndarray, ma_tight: np.ndarray) -> None:
-    """收盘后更新保本上移、移动止盈（MA20 / MA10）与次日开盘卖出标记（R8：最早次日执行）。"""
+def _update_position(
+    panel,
+    pos: _Position,
+    x: int,
+    bp: BacktestParams,
+    ma_trail: np.ndarray,
+    ma_tight: np.ndarray,
+    spec: ExitSpec | None = None,
+) -> None:
+    """收盘后更新保本上移、移动止盈、时间止损、唐奇安离场与次日开盘卖出标记（R8：最早次日执行）。"""
     j = pos.j
     if not bool(np.asarray(panel.traded)[x, j]):
         return
+    exit_spec = pos.spec if spec is None else spec
+    if exit_spec is None:
+        exit_spec = default_exit(bp)
     close_q = float(panel.close[x, j]) * pos.scale
     risk = pos.entry_price - pos.stop0
-    if risk > 0.0 and close_q >= pos.entry_price + float(bp.BREAKEVEN_R) * risk:
-        fee_total = roundtrip_cost(pos.entry_price, pos.entry_price, pos.shares, pos.entry_date, bp)
-        breakeven = ceil_tick(pos.entry_price + fee_total / max(pos.shares, 1))
-        pos.stop = max(pos.stop, breakeven)  # 从下一个交易日起生效
-    if close_q >= pos.entry_price * (1.0 + float(bp.TIGHTEN_GAIN)):
-        pos.tightened = True
+    if exit_spec.breakeven_r is not None and risk > 0.0:
+        if close_q >= pos.entry_price + float(exit_spec.breakeven_r) * risk:
+            fee_total = roundtrip_cost(pos.entry_price, pos.entry_price, pos.shares, pos.entry_date, bp)
+            breakeven = ceil_tick(pos.entry_price + fee_total / max(pos.shares, 1))
+            pos.stop = max(pos.stop, breakeven)  # 从下一个交易日起生效
+    if exit_spec.tighten_gain is not None and exit_spec.tight_ma is not None:
+        if close_q >= pos.entry_price * (1.0 + float(exit_spec.tighten_gain)):
+            pos.tightened = True
     if close_q < pos.stop:
         pos.pending = REASON_CLOSE_BREAK  # 当天卖不出且收盘跌破止损价 → 下一个可交易日开盘卖出
         return
     if pos.pending:
         return
-    ma_val = float(ma_tight[x]) if pos.tightened else float(ma_trail[x])
-    if math.isfinite(ma_val) and close_q < ma_val * pos.scale:
-        pos.pending = REASON_MA10 if pos.tightened else REASON_MA20
+    tightened = bool(pos.tightened and exit_spec.tight_ma is not None and exit_spec.tighten_gain is not None)
+    ma_window = int(exit_spec.tight_ma) if tightened else exit_spec.trail_ma
+    if ma_window is not None:
+        ma_val = float(ma_tight[x]) if tightened else float(ma_trail[x])
+        if math.isfinite(ma_val) and close_q < ma_val * pos.scale:
+            pos.pending = ma_exit_reason(int(ma_window))
+    if exit_spec.donchian_exit is not None and not pos.pending:
+        n = int(exit_spec.donchian_exit)
+        if x >= n:
+            window = np.asarray(panel.low)[x - n : x, j]
+            if np.isfinite(window).all() and close_q < float(window.min()) * pos.scale:
+                pos.pending = REASON_DONCHIAN
+    if exit_spec.time_stop_days is not None and int(pos.time_stop_due) >= 0 and not pos.pending:
+        if x >= int(pos.time_stop_due):
+            limit_up = bool(int(np.asarray(panel.lim)[x, j]) & _LIM_CLOSE_UP)
+            if bool(exit_spec.hold_while_limit_up) and limit_up:
+                pos.time_stop_due = int(x) + 1  # 到期当天收盘涨停 → 顺延 1 天
+            else:
+                pos.pending = REASON_TIME_STOP
     if bool(np.asarray(panel.is_st)[x, j]):
         pos.pending = REASON_ST
 
@@ -1296,8 +1049,28 @@ def _exit_result(pos: _Position, exit_idx: int, exit_price: float, reason: str, 
     )
 
 
+
+def _ma_arrays(close_col: np.ndarray, spec: ExitSpec) -> tuple[np.ndarray, np.ndarray]:
+    """按离场规格准备两条均线（未使用的用 NaN 数组占位）。"""
+    T = int(np.asarray(close_col).size)
+    nan = np.full(T, np.nan)
+    ma_trail = _col_ma(close_col, int(spec.trail_ma)) if spec.trail_ma else nan
+    ma_tight = _col_ma(close_col, int(spec.tight_ma)) if spec.tight_ma else nan
+    return ma_trail, ma_tight
+
+
+def _initial_take_profit(spec: ExitSpec, plan, entry_price: float) -> float:
+    """止盈价：策略直接给出的优先，否则按 ``take_profit_pct`` 从入场价计算（取整到最小价位）。"""
+    given = float(getattr(plan, "take_profit", 0.0) or 0.0)
+    if given > 0.0:
+        return given
+    if spec.take_profit_pct is not None:
+        return floor_tick(float(entry_price) * (1.0 + float(spec.take_profit_pct)))
+    return 0.0
+
+
 def simulate_exit(panel, j: int, t_signal: int, plan_or_signal, bp: BacktestParams, sp: StrategyParams) -> ExitResult | None:
-    """§4.10 入场成交模型 + 离场规则：独立模拟一笔交易（组合回测与影子交易共用）。
+    """§4.10 入场成交模型 + 离场规则（§2.4 的 ``ExitSpec``）：独立模拟一笔交易。
 
     信号日为 ``t_signal``，入场日是 ``t_signal + 1``；成交价与持仓期间的价格都换算到信号日尺度
     ``P^h_x / G_t``（d 日除权等价于条件单已按 §4.6 换算）。未成交（停牌 / 一字涨停 / 未触发 /
@@ -1310,8 +1083,9 @@ def simulate_exit(panel, j: int, t_signal: int, plan_or_signal, bp: BacktestPara
     dates = np.asarray(panel.dates)
     T = int(dates.size)
     close_col = np.asarray(panel.close)[:, j]
-    ma_trail = _col_ma(close_col, int(bp.TRAIL_MA))
-    ma_tight = _col_ma(close_col, int(bp.TIGHT_MA))
+    spec = _plan_exit(plan_or_signal, bp)
+    ma_trail, ma_tight = _ma_arrays(close_col, spec)
+    time_stop_due = d + int(spec.time_stop_days) if spec.time_stop_days is not None else -1
     pos = _Position(
         j=int(j),
         code=int(np.asarray(panel.codes)[j]),
@@ -1325,8 +1099,12 @@ def simulate_exit(panel, j: int, t_signal: int, plan_or_signal, bp: BacktestPara
         stop=float(plan_or_signal.stop),
         scale=1.0 / float(np.asarray(panel.g)[int(t_signal), j]),
         buy_limit=float(getattr(plan_or_signal, "buy_limit", 0.0)),
+        spec=spec,
+        take_profit=_initial_take_profit(spec, plan_or_signal, float(entry_price)),
+        time_stop_due=time_stop_due,
+        strategy=str(getattr(plan_or_signal, "strategy", "vcp")),
     )
-    _update_position(panel, pos, d, bp, ma_trail, ma_tight)
+    _update_position(panel, pos, d, bp, ma_trail, ma_tight, spec)
     exit_idx: int | None = None
     exit_price = 0.0
     reason = REASON_FORCE
@@ -1336,12 +1114,13 @@ def simulate_exit(panel, j: int, t_signal: int, plan_or_signal, bp: BacktestPara
             exit_price, reason = hit
             exit_idx = x
             break
-        _update_position(panel, pos, x, bp, ma_trail, ma_tight)
+        _update_position(panel, pos, x, bp, ma_trail, ma_tight, spec)
     if exit_idx is None:
         exit_idx = T - 1
         exit_price = float(np.asarray(panel.close)[T - 1, j]) * pos.scale
         reason = REASON_FORCE
     return _exit_result(pos, exit_idx, exit_price, reason, plan_or_signal, dates, bp, sp)
+
 
 
 # ---------------------------------------------------------------------------
@@ -1352,14 +1131,20 @@ _EW_MA_WINDOW = 50  # §4.9：ew_below_ma50 的窗口 [t−49, t]
 _LIM_CLOSE_DOWN = 0b01000  # lim bit3 = 收盘跌停
 
 
-def _regime_metrics(panel, f: Features, sp: StrategyParams) -> dict[str, np.ndarray]:
-    """§4.9 市场指标（在 E_t 上计算，计数用整数、求和用 ``math.fsum``）。返回各指标的长度 T 数组。"""
-    close = np.asarray(f.close, dtype=np.float64)
-    eligible = np.asarray(f.eligible, dtype=bool)
-    ma50 = np.asarray(f.ma50, dtype=np.float64)
+def _regime_metrics(panel, f: Features, sp: StrategyParams, eligible=None, ma50=None, close=None) -> dict[str, np.ndarray]:
+    """§4.9 市场指标（在 E_t 上计算，计数用整数、求和用 ``math.fsum``）。返回各指标的长度 T 数组。
+
+    ``eligible / ma50 / close`` 缺省取 VCP 的 Features；其他策略传入自己 ``min_listed`` 下的
+    ``E_t`` 与 MA50（STRATEGIES §3.3）。
+    """
+    # 不做整表向上转型（float32→float64 / int32→int64 各 33.5MB）：比较在原生 dtype 上进行（数值不变）；
+    # ew_ret 逐只用 Python float（等价于原来的 float64 除法）。
+    close = np.asarray(f.close) if close is None else np.asarray(close)
+    eligible = np.asarray(f.eligible if eligible is None else eligible, dtype=bool)
+    ma50 = np.asarray(f.ma50 if ma50 is None else ma50)
     traded = np.asarray(panel.traded, dtype=bool)
-    close_raw = np.asarray(panel.close_raw, dtype=np.int64)
-    pre_raw = np.asarray(panel.preclose_raw, dtype=np.int64)
+    close_raw = np.asarray(panel.close_raw)
+    pre_raw = np.asarray(panel.preclose_raw)
     lim = np.asarray(panel.lim, dtype=np.uint8)
     T = close.shape[0]
     breadth = np.full(T, np.nan)
@@ -1377,7 +1162,7 @@ def _regime_metrics(panel, f: Features, sp: StrategyParams) -> dict[str, np.ndar
         if t >= 1:
             ok = idx[traded[t - 1, idx] & (close[t - 1, idx] > 0)]
             if ok.size:
-                ew_ret[t] = math.fsum(close[t, j] / close[t - 1, j] - 1.0 for j in ok) / n
+                ew_ret[t] = math.fsum(float(close[t, j]) / float(close[t - 1, j]) - 1.0 for j in ok) / n
     ew_below = np.zeros(T, dtype=bool)
     vol20 = np.full(T, np.nan)
     vol_pctl = np.full(T, np.nan)
@@ -1414,44 +1199,46 @@ def _regime_metrics(panel, f: Features, sp: StrategyParams) -> dict[str, np.ndar
 
 
 def _shadow_trades(
-    panel, f: Features, sp: StrategyParams, rp: RiskParams, bp: BacktestParams, s_from: int, s_to: int
+    panel,
+    f: Features,
+    sp: StrategyParams,
+    rp: RiskParams,
+    bp: BacktestParams,
+    s_from: int,
+    s_to: int,
+    strategy=None,
 ) -> list[dict]:
-    """§4.9 影子交易：第一阶段全部信号（不经闸门、不受资金约束），s+1 日按 §4.10 成交模型触发。"""
+    """§4.9 影子交易：第一阶段全部信号（不经闸门、不受资金约束），s+1 日按 §4.10 成交模型触发。
+
+    ``strategy`` 缺省为 VCP（用 ``sp`` 作参数）；其他策略的影子交易用它自己的 ``prefilter`` /
+    ``detect`` / ``plan``，闸门的健康度规则因此按策略分别计算（STRATEGIES §3.3）。
+    """
     dates = np.asarray(panel.dates)
     T = int(dates.size)
-    mask = prefilter(f, panel, sp)
-    window = int(sp.VCP_WINDOW)
+    strat = get_strategy("vcp", params=sp) if strategy is None else strategy
+    mask = np.asarray(strat.prefilter(f, panel))
     capital = float(bp.SHADOW_CAPITAL)
     out: list[dict] = []
     for s in range(max(int(s_from), 0), min(int(s_to), T - 1) + 1):
         rows = np.flatnonzero(mask[s])
-        if rows.size == 0 or s + 1 - window < 0:
+        if rows.size == 0:
             continue
         for j in rows:
             jj = int(j)
-            sl = slice(s - window + 1, s + 1)
-            pat = detect_vcp(
-                np.asarray(panel.high)[sl, jj],
-                np.asarray(panel.low)[sl, jj],
-                np.asarray(panel.close)[sl, jj],
-                np.asarray(panel.volume)[sl, jj],
-                float(f.atr50_pct[s, jj]),
-                sp,
-            )
-            if pat is None:
+            setup = strat.detect(panel, f, jj, s)
+            if setup is None:
                 continue
-            g_s = float(np.asarray(panel.g)[s, jj])
-            if not (g_s > 0.0 and math.isfinite(g_s)):
-                continue
-            raw = int(np.asarray(panel.close_raw)[s, jj])
-            atr20_q = float(f.atr20_pct[s, jj]) * float(raw) / 100.0
-            plan = build_order(pat, raw, atr20_q, 1.0 / g_s, rp, bp, int(dates[s]), capital, 1.0)
+            plan = strat.plan(setup, panel, f, jj, s, rp, bp, capital, 1.0)
             if isinstance(plan, Reject):
                 continue
             shares = position_size(plan.buy_limit, plan.stop, capital, capital, 1.0, rp, bp, int(dates[s]))
             if shares <= 0:
                 shares = 100  # 参考股数为 0 时按 1 手（§4.9）
-            res = simulate_exit(panel, jj, s, _PlanView(plan.trigger, plan.buy_limit, plan.stop, int(shares)), bp, sp)
+            view = _PlanView(
+                plan.trigger, plan.buy_limit, plan.stop, int(shares), plan.exit, plan.take_profit,
+                plan.entry_type, plan.strategy,
+            )
+            res = simulate_exit(panel, jj, s, view, bp, sp)
             if res is None:
                 continue
             out.append(
@@ -1519,8 +1306,13 @@ def _pre_holiday(t: int, dates: np.ndarray, sp: StrategyParams) -> bool:
     return False
 
 
-def _regime_state(t: int, dates: np.ndarray, m: dict, stats_at, sp: StrategyParams) -> RegimeState:
-    """单个交易日的闸门状态（§4.9 规则表）：区间内任一天成立即生效，mult = min(生效规则的系数)。"""
+def _regime_state(
+    t: int, dates: np.ndarray, m: dict, stats_at, sp: StrategyParams, exempt: frozenset = frozenset()
+) -> RegimeState:
+    """单个交易日的闸门状态（§4.9 规则表）：区间内任一天成立即生效，mult = min(生效规则的系数)。
+
+    ``exempt`` 是策略豁免的市场类规则名（STRATEGIES §3.3）；健康度规则（影子交易）不可豁免。
+    """
     if not bool(sp.REGIME_ENABLED):
         return RegimeState(
             date=int(dates[t]), mult=1.0, level="正常", reasons=[], metrics={"breadth": float(m["breadth"][t])}
@@ -1539,11 +1331,11 @@ def _regime_state(t: int, dates: np.ndarray, m: dict, stats_at, sp: StrategyPara
         return float(m["breadth"][s])
 
     s = hit(lambda k: math.isfinite(_b(k)) and _b(k) < float(sp.BREADTH_HALF), rec)
-    if s is not None:
+    if s is not None and "宽度偏弱" not in exempt:
         actions.append(0.5)
         reasons.append(f"宽度偏弱：宽度 {_b(s) * 100:.0f}%（{_mmdd(dates[s])}）")
     s = hit(lambda k: math.isfinite(_b(k)) and _b(k) < float(sp.BREADTH_STOP), rec)
-    if s is not None:
+    if s is not None and "宽度极弱" not in exempt:
         actions.append(0.0)
         reasons.append(f"宽度极弱：宽度 {_b(s) * 100:.0f}%（{_mmdd(dates[s])}）")
 
@@ -1560,7 +1352,7 @@ def _regime_state(t: int, dates: np.ndarray, m: dict, stats_at, sp: StrategyPara
         )
 
     s = hit(_panic, int(sp.PANIC_HOLD))
-    if s is not None:
+    if s is not None and "恐慌" not in exempt:
         ld = float(m["limdown"][s])
         if math.isfinite(ld) and ld >= float(sp.PANIC_LIMDOWN):
             detail = f"跌停占比 {ld * 100:.1f}%"
@@ -1572,11 +1364,11 @@ def _regime_state(t: int, dates: np.ndarray, m: dict, stats_at, sp: StrategyPara
         lambda k: bool(m["ew_below_ma50"][k]) and math.isfinite(_b(k)) and _b(k) < float(sp.TREND_BREAK_BREADTH),
         rec,
     )
-    if s is not None:
+    if s is not None and "趋势破坏" not in exempt:
         actions.append(0.0)
         reasons.append(f"趋势破坏：等权指数跌破 MA50，宽度 {_b(s) * 100:.0f}%（{_mmdd(dates[s])}）")
     s = hit(lambda k: math.isfinite(float(m["vol_pctl"][k])) and float(m["vol_pctl"][k]) >= float(sp.VOL_PCTL_HALF), rec)
-    if s is not None:
+    if s is not None and "波动放大" not in exempt:
         actions.append(0.5)
         reasons.append(f"波动放大：20 日波动率百分位 {float(m['vol_pctl'][s]):.0f}（{_mmdd(dates[s])}）")
 
@@ -1598,7 +1390,7 @@ def _regime_state(t: int, dates: np.ndarray, m: dict, stats_at, sp: StrategyPara
     if s is not None:
         actions.append(0.0)
         reasons.append(f"影子回撤 {float(stats_at(s)['drawdown_r']):.1f}R（{_mmdd(dates[s])}）")
-    if bool(sp.HOLIDAY_RULE) and _pre_holiday(t, dates, sp):
+    if bool(sp.HOLIDAY_RULE) and "长假前" not in exempt and _pre_holiday(t, dates, sp):
         actions.append(0.0)
         reasons.append("长假前")
     mult = min(actions) if actions else 1.0
@@ -1620,25 +1412,42 @@ def _regime_state(t: int, dates: np.ndarray, m: dict, stats_at, sp: StrategyPara
 
 
 def market_regime(
-    panel, f: Features, sp: StrategyParams, rp: RiskParams, bp: BacktestParams, t_from: int, t_to: int
+    panel,
+    f: Features,
+    sp: StrategyParams,
+    rp: RiskParams,
+    bp: BacktestParams,
+    t_from: int,
+    t_to: int,
+    strategy=None,
 ) -> list[RegimeState]:
     """§4.9 市场风险闸门：返回 ``[t_from, t_to]`` 内每个交易日的 ``RegimeState``（只用当天已知的信息）。
 
     - 市场指标见 ``_regime_metrics``；影子交易由第一阶段信号按 §4.10 独立模拟（股数用 ``SHADOW_CAPITAL``，
       为 0 时 1 手），只在结果已知的那天起计入；
     - ``REGIME_ENABLED=False`` 时固定「正常」（mult = 1），仍计算市场指标用于推送展示；
-    - 全部指标都是固定长度窗口的纯函数（R2 / R6 / R9）：加载长度不同时逐位相等。
+    - 全部指标都是固定长度窗口的纯函数（R2 / R6 / R9）：加载长度不同时逐位相等；
+    - ``strategy`` 缺省为 VCP；其他策略按自己的 ``min_listed`` 计算 ``E_t``、按自己的影子交易
+      计算健康度规则，并豁免 ``strategy.regime_exempt`` 中的市场类规则（STRATEGIES §3.3）。
     """
     dates = np.asarray(panel.dates)
     T = int(dates.size)
     lo, hi = max(int(t_from), 0), min(int(t_to), T - 1)
     if hi < lo:
         return []
-    m = _regime_metrics(panel, f, sp)
+    strat = get_strategy("vcp", params=sp) if strategy is None else strategy
+    exempt = frozenset(getattr(strat, "regime_exempt", ()) or ())
+    if strat.name == "vcp":
+        m = _regime_metrics(panel, f, sp)
+    else:
+        shared = get_shared(f, panel, int(strat.min_listed), sp)
+        m = _regime_metrics(panel, f, sp, eligible=shared.eligible, ma50=shared.ma(50), close=shared.close)
     enabled = bool(sp.REGIME_ENABLED)
     trades: list[dict] = []
     if enabled:
-        trades = _shadow_trades(panel, f, sp, rp, bp, max(lo - int(sp.SHADOW_LOOKBACK), 0), hi)
+        trades = _shadow_trades(
+            panel, f, sp, rp, bp, max(lo - int(sp.SHADOW_LOOKBACK), 0), hi, strategy=strat
+        )
     cache: dict[int, dict] = {}
 
     def stats_at(s: int) -> dict:
@@ -1659,8 +1468,13 @@ def market_regime(
                 )
             )
         else:
-            out.append(_regime_state(t, dates, m, stats_at, sp))
+            out.append(_regime_state(t, dates, m, stats_at, sp, exempt))
     return out
+
+
+def _regime_for(panel, f, sp, rp, bp, t_from: int, t_to: int, strategy=None) -> list[RegimeState]:
+    """按策略取闸门状态（``scan`` / 回测的统一入口）。"""
+    return market_regime(panel, f, sp, rp, bp, t_from, t_to, strategy=strategy)
 
 
 # ---------------------------------------------------------------------------
@@ -1670,6 +1484,7 @@ def market_regime(
 _SIGNAL_COLUMNS: tuple[str, ...] = (
     "date", "t_idx", "code", "j", "score", "rs_pct", "trigger", "buy_limit", "stop", "stop_pct",
     "ref_shares", "one_lot_risk",
+    "strategy", "entry_type", "take_profit", "exit", "strategy_order",
 )
 _SHADOW_COLUMNS: tuple[str, ...] = (
     "date", "code", "t_idx", "filled", "shares", "entry_date", "exit_date", "entry_price", "exit_price",
@@ -1678,6 +1493,7 @@ _SHADOW_COLUMNS: tuple[str, ...] = (
 _TRADE_COLUMNS: tuple[str, ...] = (
     "code", "signal_date", "entry_date", "exit_date", "entry_price", "exit_price", "shares", "stop",
     "buy_limit", "planned_loss", "fees", "pnl", "r_multiple", "reason", "hold_days", "regime_mult", "return_pct",
+    "strategy",
 )
 
 
@@ -1749,22 +1565,84 @@ def _signal_row(panel, feats: Features, t: int, j: int, sp, rp, bp, capital: flo
     }
 
 
-def _make_signals(panel, feats: Features, sp, rp, bp, i0: int, i1: int, capital: float) -> pd.DataFrame:
-    """阶段 1：对 ``[i0, i1)`` 内每天通过预筛的股票做 VCP 判定与条件单，得到全部信号（不含闸门）。"""
-    mask = prefilter(feats, panel, sp)
+def _day_scores(strategy, items, feats, t: int) -> list[float]:
+    """当日信号股的评分：策略提供 ``score_batch`` 时按横截面评分（N2），否则逐只调用 ``score``。"""
+    batch = getattr(strategy, "score_batch", None)
+    if batch is not None:
+        return [float(value) for value in batch(items, feats, t)]
+    return [float(strategy.score(setup, feats, j, t)) for j, setup in items]
+
+
+def _make_signals(
+    panel, feats: Features, sp, rp, bp, i0: int, i1: int, capital: float, strategy=None, order: int = 0
+) -> pd.DataFrame:
+    """阶段 1：对 ``[i0, i1)`` 内每天通过预筛的股票做形态判定与条件单，得到全部信号（不含闸门）。
+
+    ``strategy`` 缺省为 VCP（用 ``sp`` 作参数）；``order`` 是该策略在 ``ACTIVE_STRATEGIES`` 中的序号。
+    """
+    strat = get_strategy("vcp", params=sp) if strategy is None else strategy
+    mask = np.asarray(strat.prefilter(feats, panel))
+    dates = np.asarray(panel.dates)
+    codes = np.asarray(panel.codes)
     rows: list[dict] = []
     for t in range(int(i0), int(i1)):
+        pending: list[tuple[int, object, object]] = []
         for j in np.flatnonzero(mask[t]):
-            row = _signal_row(panel, feats, t, int(j), sp, rp, bp, capital)
-            if row is not None:
-                rows.append(row)
+            jj = int(j)
+            setup = strat.detect(panel, feats, jj, t)
+            if setup is None:
+                continue
+            plan = strat.plan(setup, panel, feats, jj, t, rp, bp, float(capital), 1.0)
+            if isinstance(plan, Reject):
+                continue
+            pending.append((jj, setup, plan))
+        if not pending:
+            continue
+        scores = _day_scores(strat, [(jj, setup) for jj, setup, _ in pending], feats, t)
+        for (jj, setup, plan), score in zip(pending, scores):
+            rows.append(
+                {
+                    "date": int(dates[t]),
+                    "t_idx": int(t),
+                    "code": int(codes[jj]),
+                    "j": int(jj),
+                    "score": float(score),
+                    "rs_pct": _rs_of(feats, strat, t, jj),
+                    "trigger": plan.trigger,
+                    "buy_limit": plan.buy_limit,
+                    "stop": plan.stop,
+                    "stop_pct": plan.stop_pct,
+                    "ref_shares": int(plan.ref_shares),
+                    "one_lot_risk": plan.one_lot_risk,
+                    "strategy": str(strat.name),
+                    "entry_type": str(plan.entry_type),
+                    "take_profit": float(plan.take_profit),
+                    "exit": plan.exit,
+                    "strategy_order": int(order),
+                }
+            )
     if not rows:
         return pd.DataFrame({name: pd.Series(dtype="float64") for name in _SIGNAL_COLUMNS})
     frame = pd.DataFrame(rows, columns=list(_SIGNAL_COLUMNS))
     frame["t_idx"] = frame["t_idx"].astype(int)
     frame["code"] = frame["code"].astype(int)
     frame["j"] = frame["j"].astype(int)
-    return frame.sort_values(["date", "score", "code"], ascending=[True, False, True], kind="stable").reset_index(drop=True)
+    return frame.sort_values(
+        ["date", "strategy_order", "score", "code"], ascending=[True, True, False, True], kind="stable"
+    ).reset_index(drop=True)
+
+
+def _concat_signals(frames: list[pd.DataFrame]) -> pd.DataFrame:
+    """合并多个策略的信号（按 date、策略顺序、评分降序、代码排序）。"""
+    non_empty = [frame for frame in frames if len(frame)]
+    if not non_empty:
+        return pd.DataFrame({name: pd.Series(dtype="float64") for name in _SIGNAL_COLUMNS})
+    out = pd.concat(non_empty, ignore_index=True)
+    for column in ("t_idx", "code", "j", "strategy_order"):
+        out[column] = out[column].astype(int)
+    return out.sort_values(
+        ["date", "strategy_order", "score", "code"], ascending=[True, True, False, True], kind="stable"
+    ).reset_index(drop=True)
 
 
 def _shadow_frame(panel, signals: pd.DataFrame, sp, rp, bp) -> pd.DataFrame:
@@ -1772,16 +1650,22 @@ def _shadow_frame(panel, signals: pd.DataFrame, sp, rp, bp) -> pd.DataFrame:
     capital = float(bp.SHADOW_CAPITAL)
     dates = np.asarray(panel.dates)
     rows: list[dict] = []
-    for sig in signals.itertuples(index=False):
-        shares = position_size(float(sig.buy_limit), float(sig.stop), capital, capital, 1.0, rp, bp, int(sig.date))
-        shares = 100 if shares <= 0 else int(shares)
-        res = simulate_exit(
-            panel, int(sig.j), int(sig.t_idx), _PlanView(sig.trigger, sig.buy_limit, sig.stop, shares), bp, sp
+    for sig in signals.to_dict("records"):
+        shares = position_size(
+            float(sig["buy_limit"]), float(sig["stop"]), capital, capital, 1.0, rp, bp, int(sig["date"])
         )
+        shares = 100 if shares <= 0 else int(shares)
+        view = _PlanView(
+            float(sig["trigger"]), float(sig["buy_limit"]), float(sig["stop"]), shares,
+            _signal_exit(sig, bp), float(sig.get("take_profit", 0.0) or 0.0),
+            str(sig.get("entry_type", ENTRY_BREAK_ABOVE) or ENTRY_BREAK_ABOVE),
+            str(sig.get("strategy", "vcp") or "vcp"),
+        )
+        res = simulate_exit(panel, int(sig["j"]), int(sig["t_idx"]), view, bp, sp)
         row = {
-            "date": int(sig.date),
-            "code": int(sig.code),
-            "t_idx": int(sig.t_idx),
+            "date": int(sig["date"]),
+            "code": int(sig["code"]),
+            "t_idx": int(sig["t_idx"]),
             "filled": res is not None,
             "shares": shares,
             "entry_date": 0,
@@ -1832,8 +1716,23 @@ def _r_stats(r_values: list[float]) -> dict:
     }
 
 
-def _run_portfolio(panel, signals: pd.DataFrame, regime_states, i0: int, i1: int, sp, rp, bp, capital: float):
-    """阶段 2：组合模拟（T+1、费用、仓位与现金约束；当天卖出所得当天不可用于买入）。"""
+def _run_portfolio(
+    panel,
+    signals: pd.DataFrame,
+    regime_states,
+    i0: int,
+    i1: int,
+    sp,
+    rp,
+    bp,
+    capital: float,
+    mult_by_strategy: dict[str, dict[int, float]] | None = None,
+):
+    """阶段 2：组合模拟（T+1、费用、仓位与现金约束；当天卖出所得当天不可用于买入）。
+
+    ``mult_by_strategy`` 给出每个策略各自的闸门系数（键是信号日下标）；缺省时所有信号都用
+    ``regime_states``（单策略 / 既有测试的用法）。
+    """
     dates = np.asarray(panel.dates)
     close = np.asarray(panel.close)
     g = np.asarray(panel.g)
@@ -1843,13 +1742,17 @@ def _run_portfolio(panel, signals: pd.DataFrame, regime_states, i0: int, i1: int
     for row in signals.to_dict("records"):
         by_signal_idx.setdefault(int(row["t_idx"]), []).append(row)
     for rows in by_signal_idx.values():
-        rows.sort(key=lambda r: (-float(r["score"]), int(r["code"])))
+        # 多策略时先按 ACTIVE_STRATEGIES 的顺序、再按各自的评分（STRATEGIES §2.6）
+        rows.sort(key=lambda r: (int(r.get("strategy_order", 0) or 0), -float(r["score"]), int(r["code"])))
     ma_cache: dict[tuple[int, int], np.ndarray] = {}
 
     def _ma(jj: int, w: int) -> np.ndarray:
-        key = (jj, int(w))
+        weight = int(w)
+        if weight <= 0:
+            return np.full(int(close.shape[0]), np.nan)
+        key = (jj, weight)
         if key not in ma_cache:
-            ma_cache[key] = _col_ma(close[:, jj], int(w))
+            ma_cache[key] = _col_ma(close[:, jj], weight)
         return ma_cache[key]
 
     cash = float(capital)
@@ -1887,6 +1790,7 @@ def _run_portfolio(panel, signals: pd.DataFrame, regime_states, i0: int, i1: int
                 "hold_days": int(exit_idx - pos.entry_idx),
                 "regime_mult": float(pos.regime_mult),
                 "return_pct": pnl / (pos.entry_price * pos.shares) if pos.entry_price > 0 else 0.0,
+                "strategy": str(pos.strategy),
             }
         )
 
@@ -1898,14 +1802,19 @@ def _run_portfolio(panel, signals: pd.DataFrame, regime_states, i0: int, i1: int
             hit = _step_position(panel, pos, x, bp) if x > pos.entry_idx else None
             if hit is None:
                 if x > pos.entry_idx:
-                    _update_position(panel, pos, x, bp, _ma(pos.j, bp.TRAIL_MA), _ma(pos.j, bp.TIGHT_MA))
+                    _update_position(panel, pos, x, bp, _ma(pos.j, pos.trail_ma), _ma(pos.j, pos.tight_ma), pos.spec)
                 still.append(pos)
             else:
                 _close(pos, x, hit[0], hit[1])
         positions = still
         regime = regime_by_idx.get(x - 1)
-        mult = float(regime.mult) if regime is not None else 1.0
-        for sig in by_signal_idx.get(x - 1, []):  # 2) 处理 x−1 日的信号（按 score 降序）
+        default_mult = float(regime.mult) if regime is not None else 1.0
+        for sig in by_signal_idx.get(x - 1, []):  # 2) 处理 x−1 日的信号（按策略顺序、再按 score 降序）
+            mult = default_mult
+            if mult_by_strategy is not None:
+                table = mult_by_strategy.get(str(sig.get("strategy", "vcp") or "vcp"))
+                if table is not None:
+                    mult = float(table.get(x - 1, default_mult))
             if x >= int(i1) - 1:
                 break  # 区间最后一天不入场（无法满足 T+1）
             if any(p.code == int(sig["code"]) for p in positions):
@@ -1916,7 +1825,14 @@ def _run_portfolio(panel, signals: pd.DataFrame, regime_states, i0: int, i1: int
             if slots <= 0:
                 skipped["持仓已满"] += 1
                 continue
-            plan_view = _PlanView(float(sig["trigger"]), float(sig["buy_limit"]), float(sig["stop"]), 0)
+            spec = _signal_exit(sig, bp)
+            take_profit_sig = float(sig.get("take_profit", 0.0) or 0.0)
+            entry_type_sig = str(sig.get("entry_type", ENTRY_BREAK_ABOVE) or ENTRY_BREAK_ABOVE)
+            strategy_sig = str(sig.get("strategy", "vcp") or "vcp")
+            plan_view = _PlanView(
+                float(sig["trigger"]), float(sig["buy_limit"]), float(sig["stop"]), 0,
+                spec, take_profit_sig, entry_type_sig, strategy_sig,
+            )
             fill = _entry_fill(panel, int(sig["j"]), x - 1, plan_view, bp)
             if fill is None:
                 continue  # 未触发 / 未成交：不计入跳过原因
@@ -1949,8 +1865,14 @@ def _run_portfolio(panel, signals: pd.DataFrame, regime_states, i0: int, i1: int
                 scale=1.0 / float(g[x - 1, int(sig["j"])]),
                 regime_mult=mult,
                 buy_limit=float(sig["buy_limit"]),
+                spec=spec,
+                take_profit=_initial_take_profit(spec, plan_view, float(entry_price)),
+                time_stop_due=(d + int(spec.time_stop_days)) if spec.time_stop_days is not None else -1,
+                strategy=strategy_sig,
+                trail_ma=int(spec.trail_ma) if spec.trail_ma else 0,
+                tight_ma=int(spec.tight_ma) if spec.tight_ma else 0,
             )
-            _update_position(panel, pos, d, bp, _ma(pos.j, bp.TRAIL_MA), _ma(pos.j, bp.TIGHT_MA))
+            _update_position(panel, pos, d, bp, _ma(pos.j, pos.trail_ma), _ma(pos.j, pos.tight_ma), spec)
             positions.append(pos)
             slots -= 1
         value = math.fsum(pos.shares * float(close[x, pos.j]) * pos.scale for pos in positions)
@@ -2141,29 +2063,81 @@ def _regime_frame(regime_states) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=list(_REGIME_COLUMNS))
 
 
-def _backtest_core(
-    panel, feats: Features, i0: int, i1: int, sp, rp, bp, capital: float, regime_on: bool = True, regime_states=None
-) -> BacktestResult:
-    """回测内核：可复用已计算的 ``feats`` 与闸门状态（稳健性检验用，特征只计算一次）。"""
-    dates = np.asarray(panel.dates)
-    signals = _make_signals(panel, feats, sp, rp, bp, i0, i1, capital)
-    if regime_states is None:
-        if regime_on and bool(sp.REGIME_ENABLED):
-            regime_states = market_regime(panel, feats, sp, rp, bp, i0, i1 - 1)
+def _plain_regime(dates, feats, i0: int, i1: int, strategy=None) -> list[RegimeState]:
+    """闸门固定「正常」（``regime_on=False`` 或 ``REGIME_ENABLED=False``），仍带市场宽度用于展示。"""
+    out: list[RegimeState] = []
+    for t in range(int(i0), int(i1)):
+        if strategy is None or getattr(strategy, "name", "vcp") == "vcp":
+            breadth = _breadth_row(feats, t)
         else:
-            regime_states = [
-                RegimeState(
-                    date=int(dates[t]), mult=1.0, level="正常", reasons=[], metrics={"breadth": _breadth_row(feats, t)}
-                )
-                for t in range(int(i0), int(i1))
-            ]
+            breadth = float("nan")
+        out.append(RegimeState(date=int(dates[t]), mult=1.0, level="正常", reasons=[], metrics={"breadth": breadth}))
+    return out
+
+
+def _backtest_core(
+    panel,
+    feats: Features,
+    i0: int,
+    i1: int,
+    sp,
+    rp,
+    bp,
+    capital: float,
+    regime_on: bool = True,
+    regime_states=None,
+    strategies=None,
+) -> BacktestResult:
+    """回测内核：可复用已计算的 ``feats`` 与闸门状态（稳健性检验用，特征只计算一次）。
+
+    多策略（STRATEGIES §2.6）：每个策略分别生成信号、分别取自己的闸门状态；组合模拟时信号
+    合并（先按 ``strategies`` 的顺序、再按各自的评分），共用 3 个持仓名额和同一份资金。
+    """
+    dates = np.asarray(panel.dates)
+    picked = _pick_strategies(strategies, sp)
+    single = len(picked) == 1
+    if regime_states is None:
+        states_by_name: dict[str, list[RegimeState]] = {}
+        for strat in picked:
+            if regime_on and bool(sp.REGIME_ENABLED):
+                states_by_name[strat.name] = market_regime(panel, feats, sp, rp, bp, i0, i1 - 1, strategy=strat)
+            else:
+                states_by_name[strat.name] = _plain_regime(dates, feats, i0, i1, strat)
+        regime_states = states_by_name[picked[0].name]
+    else:
+        states_by_name = {picked[0].name: regime_states}
+    mult_by_strategy = {
+        name: {int(i0) + k: float(state.mult) for k, state in enumerate(states)}
+        for name, states in states_by_name.items()
+    }
+    frames: list[pd.DataFrame] = []
+    for order, strat in enumerate(picked):
+        frames.append(_make_signals(panel, feats, sp, rp, bp, i0, i1, capital, strategy=strat, order=order))
+        if not single:
+            clear_shared(feats)  # 多策略：每个策略的共用指标算完就释放（内存预算 480MB）
+    signals = frames[0] if single else _concat_signals(frames)
+    del feats  # 组合模拟与影子交易不再需要特征，先释放（回测内存预算 480MB）
+    _trim_memory()
     shadow = _shadow_frame(panel, signals, sp, rp, bp)
     trades, equity, skipped, zero_share = _run_portfolio(
-        panel, signals, regime_states, i0, i1, sp, rp, bp, float(capital)
+        panel, signals, regime_states, i0, i1, sp, rp, bp, float(capital), mult_by_strategy=mult_by_strategy
     )
     summary = _build_summary(
         trades, equity, shadow, skipped, zero_share, float(capital), regime_states, i0, i1
     )
+    if not single:
+        summary["by_strategy"] = {
+            strat.name: {
+                **{
+                    key: value
+                    for key, value in _period_stats(
+                        trades[trades["strategy"] == strat.name] if len(trades) else trades
+                    ).items()
+                },
+                "n_signals": int((signals["strategy"] == strat.name).sum()) if len(signals) else 0,
+            }
+            for strat in picked
+        }
     return BacktestResult(
         summary=summary,
         trades=trades,
@@ -2172,6 +2146,22 @@ def _backtest_core(
         shadow=shadow,
         regime=_regime_frame(regime_states),
     )
+
+
+def _trim_memory() -> None:
+    """回收循环引用并让 glibc 把空闲堆页还给操作系统（Linux ``malloc_trim``；其他平台无操作）。"""
+    try:
+        import gc
+
+        gc.collect()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:  # noqa: BLE001 - 非 Linux 平台没有 malloc_trim
+        pass
 
 
 def backtest(
@@ -2183,17 +2173,25 @@ def backtest(
     bp: BacktestParams,
     capital: float,
     regime_on: bool = True,
+    strategies=None,
 ) -> BacktestResult:
     """§4.10 回测：信号 → 影子交易 / 闸门 → 组合模拟（T+1、费用、仓位与现金约束）。
 
     ``start`` / ``end`` 是日期（yyyymmdd），区间为 ``[start, end)``。``regime_on=False`` 时闸门固定「正常」。
+    ``strategies`` 是策略名或策略对象的列表（STRATEGIES §2.6），缺省为 VCP（用 ``sp`` 作参数）。
     内存与区间校验由调用方（main.py）负责；审计用独立的 ``audit_trades``。
     """
     i0, i1 = _resolve_range(panel, start, end)
     if i1 - i0 < 2:
         raise ValueError(f"回测区间太短：{start}–{end}（{max(i1 - i0, 0)} 个交易日）")
-    feats = compute_features(panel, sp)
-    return _backtest_core(panel, feats, i0, i1, sp, rp, bp, float(capital), bool(regime_on))
+    _trim_memory()  # 先把读取阶段释放的堆页还给系统，再算特征（T12-1 / T14-1 的 480MB 预算）
+    picked = _pick_strategies(strategies, sp)
+    feats = _features_for(panel, picked, sp)
+    result = _backtest_core(
+        panel, feats, i0, i1, sp, rp, bp, float(capital), bool(regime_on), strategies=picked
+    )
+    _trim_memory()  # 把回测阶段释放的堆页还给系统，留给审计阶段
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -2228,17 +2226,40 @@ def _ma_naive(column: np.ndarray, w: int) -> list[float]:
     return out
 
 
-def _independent_exit(panel, j: int, t_signal: int, stop0: float, shares: int, entry_price: float, entry_idx: int, bp):
-    """审计用的独立实现：朴素循环重算一笔交易的离场日、离场价与原因（§4.11 第 3 条）。"""
+def _independent_exit(
+    panel,
+    j: int,
+    t_signal: int,
+    stop0: float,
+    shares: int,
+    entry_price: float,
+    entry_idx: int,
+    bp,
+    spec: ExitSpec | None = None,
+    take_profit: float = 0.0,
+) -> tuple[int, float, str]:
+    """审计用的独立实现：朴素循环重算一笔交易的离场日、离场价与原因（§4.11 第 3 条）。
+
+    支持 ``ExitSpec`` 的全部规则（止盈、时间止损、唐奇安离场、均线离场）与 §2.4 的同日顺序。
+    """
     dates = np.asarray(panel.dates)
     close64 = np.asarray(panel.close)[:, j].astype(np.float64)
     T = int(close64.size)
     scale = 1.0 / float(np.asarray(panel.g)[t_signal, j])
-    ma20 = _ma_naive(close64, int(bp.TRAIL_MA))
-    ma10 = _ma_naive(close64, int(bp.TIGHT_MA))
+    exit_spec = default_exit(bp) if spec is None else spec
+    if exit_spec.trail_ma:
+        ma_trail = _ma_naive(close64, int(exit_spec.trail_ma))
+    else:
+        ma_trail = [float("nan")] * T
+    if exit_spec.tight_ma:
+        ma_tight = _ma_naive(close64, int(exit_spec.tight_ma))
+    else:
+        ma_tight = [float("nan")] * T
     stop = float(stop0)
     tightened = False
     pending = ""
+    tp = float(take_profit)
+    due = (int(entry_idx) + int(exit_spec.time_stop_days)) if exit_spec.time_stop_days is not None else -1
     for x in range(int(entry_idx), T):
         if not bool(np.asarray(panel.traded)[x, j]):
             continue
@@ -2248,29 +2269,52 @@ def _independent_exit(panel, j: int, t_signal: int, stop0: float, shares: int, e
             else:
                 open_q = float(np.asarray(panel.open)[x, j]) * scale
                 low_q = float(np.asarray(panel.low)[x, j]) * scale
+                high_q = float(np.asarray(panel.high)[x, j]) * scale
                 if pending:
                     return x, open_q, pending
                 if open_q <= stop:
                     return x, open_q, REASON_STOP
+                if tp > 0.0 and open_q >= tp:
+                    return x, open_q, REASON_TAKE_PROFIT
                 if low_q <= stop:
                     floor_price = math.floor(stop * (1.0 - float(bp.FILL_SLIPPAGE)) * 100.0 + _eps_cents()) / 100.0
                     return x, max(low_q, floor_price), REASON_STOP
+                if tp > 0.0 and high_q >= tp:
+                    floor_price = math.floor(tp * (1.0 - float(bp.FILL_SLIPPAGE)) * 100.0 + _eps_cents()) / 100.0
+                    return x, max(low_q, floor_price), REASON_TAKE_PROFIT
         close_q = float(close64[x]) * scale
         risk = float(entry_price) - float(stop0)
-        if risk > 0.0 and close_q >= float(entry_price) + float(bp.BREAKEVEN_R) * risk:
-            fee_total = roundtrip_cost(entry_price, entry_price, shares, int(dates[entry_idx]), bp)
-            breakeven = math.ceil((float(entry_price) + fee_total / max(shares, 1)) * 100.0 - _eps_cents()) / 100.0
-            stop = max(stop, breakeven)
-        if close_q >= float(entry_price) * (1.0 + float(bp.TIGHTEN_GAIN)):
-            tightened = True
+        if exit_spec.breakeven_r is not None and risk > 0.0:
+            if close_q >= float(entry_price) + float(exit_spec.breakeven_r) * risk:
+                fee_total = roundtrip_cost(entry_price, entry_price, shares, int(dates[entry_idx]), bp)
+                breakeven = math.ceil((float(entry_price) + fee_total / max(shares, 1)) * 100.0 - _eps_cents()) / 100.0
+                stop = max(stop, breakeven)
+        if exit_spec.tighten_gain is not None and exit_spec.tight_ma is not None:
+            if close_q >= float(entry_price) * (1.0 + float(exit_spec.tighten_gain)):
+                tightened = True
         if close_q < stop:
             pending = REASON_CLOSE_BREAK
             continue
         if pending:
             continue
-        ma_val = ma10[x] if tightened else ma20[x]
-        if ma_val == ma_val and close_q < ma_val * scale:
-            pending = REASON_MA10 if tightened else REASON_MA20
+        use_tight = bool(tightened and exit_spec.tight_ma is not None and exit_spec.tighten_gain is not None)
+        ma_window = exit_spec.tight_ma if use_tight else exit_spec.trail_ma
+        if ma_window is not None:
+            ma_val = ma_tight[x] if use_tight else ma_trail[x]
+            if ma_val == ma_val and close_q < ma_val * scale:
+                pending = ma_exit_reason(int(ma_window))
+        if not pending and exit_spec.donchian_exit is not None:
+            n = int(exit_spec.donchian_exit)
+            if x >= n:
+                window = [float(v) for v in np.asarray(panel.low)[x - n : x, j]]
+                if all(v == v for v in window) and close_q < min(window) * scale:
+                    pending = REASON_DONCHIAN
+        if not pending and exit_spec.time_stop_days is not None and due >= 0 and x >= due:
+            limit_up = bool(int(np.asarray(panel.lim)[x, j]) & _LIM_CLOSE_UP)
+            if bool(exit_spec.hold_while_limit_up) and limit_up:
+                due = x + 1
+            else:
+                pending = REASON_TIME_STOP
         if bool(np.asarray(panel.is_st)[x, j]):
             pending = REASON_ST
     return T - 1, float(close64[T - 1]) * scale, REASON_FORCE
@@ -2304,6 +2348,10 @@ def _audit_trade(row, panel, dates, signals: pd.DataFrame, code_to_j: dict[int, 
     if not (g_t > 0.0):
         raise AuditError(f"{code} 的信号日复权因子非法")
     matched = signals[(signals["code"] == code) & (signals["date"] == int(row.signal_date))]
+    if "strategy" in signals.columns and hasattr(row, "strategy") and len(matched) > 1:
+        subset = matched[matched["strategy"] == str(row.strategy)]
+        if len(subset) > 0:
+            matched = subset
     if len(matched) == 0:
         raise AuditError(f"{code} 在 {row.signal_date} 的交易找不到对应信号")
     trigger = float(matched["trigger"].iloc[0])
@@ -2311,6 +2359,11 @@ def _audit_trade(row, panel, dates, signals: pd.DataFrame, code_to_j: dict[int, 
     stop0 = float(matched["stop"].iloc[0])
     if abs(buy_limit - float(row.buy_limit)) > 0.005 + 1e-9 or abs(stop0 - float(row.stop)) > 0.005 + 1e-9:
         raise AuditError(f"{code} 的限价 / 止损与信号不一致")
+    entry_type = str(matched["entry_type"].iloc[0]) if "entry_type" in signals.columns else ENTRY_BREAK_ABOVE
+    take_profit_sig = float(matched["take_profit"].iloc[0]) if "take_profit" in signals.columns else 0.0
+    spec = matched["exit"].iloc[0] if "exit" in signals.columns else None
+    if not isinstance(spec, ExitSpec):
+        spec = default_exit(bp)
     if not bool(np.asarray(panel.traded)[entry_idx, j]):
         raise AuditError(f"{code} 在停牌日 {row.entry_date} 入场")
     lim_in = int(np.asarray(panel.lim)[entry_idx, j])
@@ -2320,16 +2373,25 @@ def _audit_trade(row, panel, dates, signals: pd.DataFrame, code_to_j: dict[int, 
     high_in = float(np.asarray(panel.high)[entry_idx, j]) / g_t
     low_in = float(np.asarray(panel.low)[entry_idx, j]) / g_t
     entry_price = float(row.entry_price)
-    if high_in < trigger - 0.005 - 1e-9:
-        raise AuditError(f"{code} 的入场日最高价未达到触发价")
     if entry_price > buy_limit + 0.005 + 1e-9:
         raise AuditError(f"{code} 的成交价高于限价")
     if entry_price < low_in - 0.005 - 1e-9 or entry_price > high_in + 0.005 + 1e-9:
         raise AuditError(f"{code} 的入场成交价 {entry_price} 超出当天最高价 / 最低价")
-    if open_in >= trigger:
-        expected_entry = open_in if open_in <= buy_limit else buy_limit
+    if entry_type == ENTRY_DIP_BELOW:
+        # §2.3 回调低吸：开盘价 ≤ 触发价 → 按开盘价成交；否则最低价 ≤ 触发价 → 触发价加滑点
+        if low_in > trigger + 0.005 + 1e-9:
+            raise AuditError(f"{code} 的入场日最低价未达到触发价（回调低吸）")
+        if open_in <= trigger:
+            expected_entry = open_in
+        else:
+            expected_entry = min(trigger * (1.0 + float(bp.FILL_SLIPPAGE)), buy_limit)
     else:
-        expected_entry = min(trigger * (1.0 + float(bp.FILL_SLIPPAGE)), buy_limit)
+        if high_in < trigger - 0.005 - 1e-9:
+            raise AuditError(f"{code} 的入场日最高价未达到触发价")
+        if open_in >= trigger:
+            expected_entry = open_in if open_in <= buy_limit else buy_limit
+        else:
+            expected_entry = min(trigger * (1.0 + float(bp.FILL_SLIPPAGE)), buy_limit, high_in)
     if abs(expected_entry - entry_price) > 0.005 + 1e-9:
         raise AuditError(f"{code} 的入场成交价 {entry_price} 与成交模型计算的 {expected_entry} 不一致")
     if lim_in & _LIM_TOUCH_UP:
@@ -2344,7 +2406,11 @@ def _audit_trade(row, panel, dates, signals: pd.DataFrame, code_to_j: dict[int, 
     high_out = float(np.asarray(panel.high)[exit_idx, j]) / g_t
     if exit_price < low_out - 0.005 - 1e-9 or exit_price > high_out + 0.005 + 1e-9:
         raise AuditError(f"{code} 的离场成交价 {exit_price} 超出当天最高价 / 最低价")
-    exp_idx, exp_price, exp_reason = _independent_exit(panel, j, sig_idx, stop0, shares, entry_price, entry_idx, bp)
+    plan_view = _PlanView(trigger, buy_limit, stop0, shares, spec, take_profit_sig, entry_type, str(getattr(row, "strategy", "vcp")))
+    take_profit = _initial_take_profit(spec, plan_view, entry_price)
+    exp_idx, exp_price, exp_reason = _independent_exit(
+        panel, j, sig_idx, stop0, shares, entry_price, entry_idx, bp, spec=spec, take_profit=take_profit
+    )
     if exp_idx != exit_idx or exp_reason != str(row.reason):
         hint = "（收盘破位后下一个可交易日仍未卖出）" if exp_reason == REASON_CLOSE_BREAK else ""
         raise AuditError(
@@ -2412,23 +2478,46 @@ def _audit_r6(res: BacktestResult, panel, sp, rp, bp, capital: float) -> dict:
     panel_dates = np.asarray(panel.dates)
     codes = np.asarray(panel.codes)
     checked = 0
+    has_strategy = "strategy" in signals.columns
     for day in days:
         t = int(np.searchsorted(panel_dates, day))
         truncated = _panel_prefix(panel, t)
-        feats = compute_features(truncated, sp)
-        mask = prefilter(feats, truncated, sp)
-        for row in picked[picked["date"] == day].itertuples(index=False):
+        rows = picked[picked["date"] == day]
+        names = {str(getattr(row, "strategy", "vcp") or "vcp") for row in rows.itertuples(index=False)}
+        feats = compute_features(truncated, sp) if "vcp" in names else None
+        mask = prefilter(feats, truncated, sp) if feats is not None else None
+        stub = None
+        for row in rows.itertuples(index=False):
             j = int(np.flatnonzero(codes == int(row.code))[0])
-            if not bool(mask[t, j]):
-                raise AuditError(f"截断面板上 {day} 的 {int(row.code)} 未通过预筛（R6）")
-            if abs(float(feats.rs_pct[t, j]) - float(row.rs_pct)) > 1e-4:
-                raise AuditError(f"截断面板上 {day} 的 {int(row.code)} RS 百分位不一致（R6）")
-            fresh = _signal_row(truncated, feats, t, j, sp, rp, bp, capital)
-            if fresh is not None:
-                for key in ("trigger", "buy_limit", "stop"):
-                    if abs(float(fresh[key]) - float(getattr(row, key))) > 1e-6:
+            name = str(getattr(row, "strategy", "vcp") or "vcp") if has_strategy else "vcp"
+            if name == "vcp":
+                if not bool(mask[t, j]):
+                    raise AuditError(f"截断面板上 {day} 的 {int(row.code)} 未通过预筛（R6）")
+                if abs(float(feats.rs_pct[t, j]) - float(row.rs_pct)) > 1e-4:
+                    raise AuditError(f"截断面板上 {day} 的 {int(row.code)} RS 百分位不一致（R6）")
+                fresh = _signal_row(truncated, feats, t, j, sp, rp, bp, capital)
+                if fresh is not None:
+                    for key in ("trigger", "buy_limit", "stop"):
+                        if abs(float(fresh[key]) - float(getattr(row, key))) > 1e-6:
+                            raise AuditError(f"截断面板上 {day} 的 {int(row.code)} {key} 不一致（R6）")
+            else:
+                strat = get_strategy(name)
+                if stub is None:
+                    stub = FeatureStub(truncated)
+                setup = strat.detect(truncated, stub, j, t)
+                if setup is None:
+                    raise AuditError(f"截断面板上 {day} 的 {int(row.code)} 未通过 {name} 判定（R6）")
+                plan = strat.plan(setup, truncated, stub, j, t, rp, bp, capital, 1.0)
+                if isinstance(plan, Reject):
+                    raise AuditError(f"截断面板上 {day} 的 {int(row.code)} 被拒绝：{plan.reason}（R6）")
+                for key, value in (("trigger", plan.trigger), ("buy_limit", plan.buy_limit), ("stop", plan.stop)):
+                    if abs(float(value) - float(getattr(row, key))) > 1e-6:
                         raise AuditError(f"截断面板上 {day} 的 {int(row.code)} {key} 不一致（R6）")
+                del stub
+                stub = None
             checked += 1
+        del feats, mask  # 先释放上一次的特征，避免下一轮 compute_features 时两份特征同时在内存里
+        del truncated
     return {"sampled": checked, "dates": len(days)}
 
 
@@ -2474,12 +2563,20 @@ def _plan_output(
     capital: float,
     regime_mult: float,
     notes: list[str],
+    source: OrderPlan | None = None,
+    take_profit: float = 0.0,
 ) -> OrderPlan:
-    """由三个价格生成 ``OrderPlan``（重算参考股数、往返费用与 1 手风险，并校验价格约束）。"""
+    """由三个价格生成 ``OrderPlan``（重算参考股数、往返费用与 1 手风险，并校验价格约束）。
+
+    ``source`` 给出原条件单时，沿用它的 ``strategy`` / ``entry_type`` / ``exit``（除权换算不改变策略规则）。
+    """
     trigger, buy_limit, stop = round(float(trigger), 2), round(float(buy_limit), 2), round(float(stop), 2)
-    trig_c, buy_c, stop_c = _cents(trigger), _cents(buy_limit), _cents(stop)
-    if not (stop_c < trig_c <= buy_c <= _cents(up_next)) or stop_c <= int(down_c):
-        raise ValueError(f"除权换算后的价格不满足约束：stop={stop} trigger={trigger} buy={buy_limit} up={up_next}")
+    entry_type = str(getattr(source, "entry_type", ENTRY_BREAK_ABOVE) or ENTRY_BREAK_ABOVE)
+    up_next_r, down_next_r = round(float(up_next), 2), round(int(down_c) / 100.0, 2)
+    try:
+        check_plan(stop, trigger, buy_limit, up_next_r, down_next_r, entry_type)
+    except AssertionError as exc:
+        raise ValueError(f"除权换算后的价格不满足约束：stop={stop} trigger={trigger} buy={buy_limit} up={up_next}") from exc
     shares = position_size(buy_limit, stop, capital, capital, regime_mult, rp, bp, int(date))
     lot_qty = 100 if shares <= 0 else int(shares)
     fee = roundtrip_cost(buy_limit, buy_limit, lot_qty, date, bp)
@@ -2499,6 +2596,10 @@ def _plan_output(
         one_lot_risk_pct=(one_lot_risk / float(capital)) if float(capital) > 0 else 0.0,
         limit_up_next=round(float(up_next), 2),
         notes=list(notes),
+        strategy=str(getattr(source, "strategy", "vcp") or "vcp"),
+        entry_type=entry_type,
+        take_profit=round(float(take_profit), 2),
+        exit=getattr(source, "exit", None),
     )
 
 
@@ -2541,9 +2642,10 @@ def apply_ex_adjust(
     stop = max(stop, ceil_tick(buy_limit * (1.0 - float(rp.MAX_STOP_PCT))))
     if _cents(stop) <= down_c:
         stop = ceil_tick(down_c / 100.0 + tick)
+    take_profit = floor_tick(float(plan.take_profit) * k) if float(getattr(plan, "take_profit", 0.0) or 0.0) > 0.0 else 0.0
     return _plan_output(
         trigger, buy_limit, stop, up_next, down_c, rp, bp, date, capital, regime_mult,
-        list(plan.notes) + [EX_NOTE_ADJUSTED],
+        list(plan.notes) + [EX_NOTE_ADJUSTED], source=plan, take_profit=take_profit,
     )
 
 
@@ -2613,8 +2715,13 @@ def _bootstrap_group(r_values: list[float], n_boot: int) -> dict:
     }
 
 
-def _simulate_open_entry(panel, j: int, t_signal: int, stop_pct: float, bp, sp, ma_cache: dict) -> float | None:
-    """随机入场对照（§4.12）：次日开盘买入、止损幅度 = ``stop_pct``、离场规则相同；返回 R 或 None。"""
+def _simulate_open_entry(
+    panel, j: int, t_signal: int, stop_pct: float, bp, sp, ma_cache: dict, spec: ExitSpec | None = None
+) -> float | None:
+    """随机入场对照（§4.12 / §6.2）：次日开盘买入、止损幅度 = ``stop_pct``、离场规则相同；返回 R 或 None。
+
+    ``spec`` 给出时按策略自己的离场规格（含止盈 / 时间止损 / 唐奇安 / 均线）；缺省为 VCP 默认规格。
+    """
     dates = np.asarray(panel.dates)
     T = int(dates.size)
     d = int(t_signal) + 1
@@ -2628,18 +2735,26 @@ def _simulate_open_entry(panel, j: int, t_signal: int, stop_pct: float, bp, sp, 
     entry_price = float(np.asarray(panel.open)[d, j]) / g_d
     if entry_price <= 0.0:
         return None
+    exit_spec = default_exit(bp) if spec is None else spec
     stop = floor_tick(entry_price * (1.0 - float(stop_pct)))
     shares = 300
     pos = _Position(
         j=int(j), code=int(np.asarray(panel.codes)[j]), t_signal=d, entry_idx=d, entry_date=int(dates[d]),
         signal_date=int(dates[d]), entry_price=float(entry_price), shares=shares, stop0=float(stop),
-        stop=float(stop), scale=1.0 / g_d, buy_limit=float(entry_price),
+        stop=float(stop), scale=1.0 / g_d, buy_limit=float(entry_price), spec=exit_spec,
+        take_profit=(
+            floor_tick(entry_price * (1.0 + float(exit_spec.take_profit_pct)))
+            if exit_spec.take_profit_pct is not None
+            else 0.0
+        ),
+        time_stop_due=(d + int(exit_spec.time_stop_days)) if exit_spec.time_stop_days is not None else -1,
     )
-    for w in (int(bp.TRAIL_MA), int(bp.TIGHT_MA)):
-        if (int(j), w) not in ma_cache:
+    for w in (int(exit_spec.trail_ma or 0), int(exit_spec.tight_ma or 0)):
+        if w > 0 and (int(j), w) not in ma_cache:
             ma_cache[(int(j), w)] = _col_ma(np.asarray(panel.close)[:, j], w)
-    ma_trail, ma_tight = ma_cache[(int(j), int(bp.TRAIL_MA))], ma_cache[(int(j), int(bp.TIGHT_MA))]
-    _update_position(panel, pos, d, bp, ma_trail, ma_tight)
+    ma_trail = ma_cache.get((int(j), int(exit_spec.trail_ma or 0)), np.full(T, np.nan))
+    ma_tight = ma_cache.get((int(j), int(exit_spec.tight_ma or 0)), np.full(T, np.nan))
+    _update_position(panel, pos, d, bp, ma_trail, ma_tight, exit_spec)
     exit_idx: int | None = None
     exit_price, reason = 0.0, REASON_FORCE
     for x in range(d + 1, T):
@@ -2648,7 +2763,7 @@ def _simulate_open_entry(panel, j: int, t_signal: int, stop_pct: float, bp, sp, 
             exit_price, reason = hit
             exit_idx = x
             break
-        _update_position(panel, pos, x, bp, ma_trail, ma_tight)
+        _update_position(panel, pos, x, bp, ma_trail, ma_tight, exit_spec)
     if exit_idx is None:
         exit_idx = T - 1
         exit_price = float(np.asarray(panel.close)[T - 1, j]) * pos.scale
@@ -2660,7 +2775,10 @@ def _random_entry_group(panel, feats: Features, sp, rp, bp, signals: pd.DataFram
     """随机入场对照（§4.12）：每个随机种子抽与 VCP 信号同数量的股票，次日开盘买入，离场规则相同。"""
     if len(signals) == 0 or int(seeds) <= 0:
         return {"seeds": 0, "per_seed": [], "mean_r": float("nan")}
-    pool = feats.eligible & feats.ma_trend & feats.range_52w & feats.liquid & feats.clean
+    pool = np.logical_and(feats.eligible, feats.ma_trend)
+    pool &= feats.range_52w
+    pool &= feats.liquid
+    pool &= feats.clean
     codes = np.asarray(panel.codes)
     by_day = {int(day): grp for day, grp in signals.groupby("date")}
     ma_cache: dict[tuple[int, int], np.ndarray] = {}
@@ -2749,7 +2867,9 @@ def robustness(
     if i1 - i0 < 3:
         raise ValueError(f"回测区间太短：{start}–{end}")
     feats = compute_features(panel, sp)  # 特征只计算一次，各组复用
+    _trim_memory()  # 释放特征计算的临时堆页（T14-1 的 480MB 预算）
     base = _backtest_core(panel, feats, i0, i1, sp, rp, bp, capital, True)
+    _trim_memory()
     base_brief = _bt_brief(base)
     dates = np.asarray(panel.dates)
     result: dict = {

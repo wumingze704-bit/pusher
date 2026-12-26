@@ -24,7 +24,9 @@ from zoneinfo import ZoneInfo
 import config
 import data_manager as dm
 import notifier as nt
+import strategies
 import vcp_engine as ve
+from strategies import validation as sv
 
 logger = logging.getLogger("main")
 
@@ -148,14 +150,31 @@ def _with_lock(func, args) -> int:
 
 
 def scan_digest(res) -> str:
-    """候选股与价格（整数分）的摘要，用来判断是否需要发送更正推送（§3.6）。"""
+    """候选股与价格（整数分）的摘要，用来判断是否需要发送更正推送（§3.6）。
+
+    多策略 / 观察状态时把分节、策略名与验证状态也计入（单 VCP 的摘要与原来完全相同）。
+    """
+    sections = list(getattr(res, "sections", None) or [])
+    multi = len(sections) > 1 or any(str(getattr(sec, "status", "")) == "观察" for sec in sections)
     parts = []
-    for cand in getattr(res, "candidates", None) or []:
-        plan = cand.plan
-        parts.append(
-            f"{int(cand.code)}:{int(round(float(plan.trigger) * 100))}:{int(round(float(plan.buy_limit) * 100))}"
-            f":{int(round(float(plan.stop) * 100))}:{int(plan.ref_shares)}"
-        )
+    if multi:
+        for sec in sections:
+            tag = f"{sec.name}:{getattr(sec, 'status', '')}"
+            parts.append(tag)
+            for cand in getattr(sec, "candidates", None) or []:
+                plan = cand.plan
+                parts.append(
+                    f"{sec.name}:{int(cand.code)}:{int(round(float(plan.trigger) * 100))}"
+                    f":{int(round(float(plan.buy_limit) * 100))}:{int(round(float(plan.stop) * 100))}"
+                    f":{int(plan.ref_shares)}"
+                )
+    else:
+        for cand in getattr(res, "candidates", None) or []:
+            plan = cand.plan
+            parts.append(
+                f"{int(cand.code)}:{int(round(float(plan.trigger) * 100))}:{int(round(float(plan.buy_limit) * 100))}"
+                f":{int(round(float(plan.stop) * 100))}:{int(plan.ref_shares)}"
+            )
     regime = getattr(res, "regime", None)
     head = f"{int(getattr(res, 'date', 0) or 0)}:{(float(getattr(regime, 'mult', 1.0)) if regime else 1.0):.2f}"
     return hashlib.sha256((head + "|" + ";".join(parts)).encode("utf-8")).hexdigest()[:16]
@@ -174,12 +193,16 @@ def load_names() -> dict[int, str]:
 
 
 def run_scan(today: int):
-    """实盘扫描：加载面板 → ``vcp_engine.scan`` → 次日除权检查（§6.2）。"""
+    """实盘扫描：加载面板 → ``vcp_engine.scan``（已启用的策略逐个分节）→ 次日除权检查（§6.2）。"""
     panel = dm.load_panel(n_bars=int(config.STRATEGY.LIVE_LOAD_BARS), end_date=int(today))
     if int(panel.dates[-1]) != int(today):
         raise dm.DataIntegrityError(f"面板最新交易日 {int(panel.dates[-1])} 不是今天 {int(today)}")
+    records = sv.load_status()
+    statuses = {str(name): str(record.get("status") or "") for name, record in records.items()}
+    versions = {str(name): int(record.get("versions_tested", 0) or 0) for name, record in records.items()}
     res = ve.scan(
-        panel, int(panel.dates.size) - 1, config.STRATEGY, config.RISK, float(config.CAPITAL), load_names()
+        panel, int(panel.dates.size) - 1, config.STRATEGY, config.RISK, float(config.CAPITAL), load_names(),
+        statuses=statuses, versions=versions,
     )
     next_day = int(dm.get_calendar().next_open(int(today)))
     try:
@@ -225,10 +248,16 @@ def cmd_init(args) -> int:
     return EXIT_OK
 
 
+def _assumed_holiday(cal, today: int, stage: str, exc: BaseException) -> bool:
+    """今天是不是"外推的暂定交易日"且没有当日行情（休市）——是则安静退出、不告警。"""
+    return stage == "update" and dm.is_assumed_trading_day(cal, today) and dm.is_no_market_today(exc)
+
+
 def cmd_daily(args) -> int:
     """主任务（§6.2）：交易日校验 → 更新时间 → 扫描 → 推送；失败只告警、不推送候选股。"""
     today = _today()
     stage = "time"
+    cal = None
     try:
         bj = _beijing(_now())
         cal = dm.get_calendar()
@@ -245,7 +274,7 @@ def cmd_daily(args) -> int:
             return EXIT_ERROR
         stage = "update"
         dm.refresh_meta_safe()
-        rep = dm.daily_update(today, force=bool(getattr(args, "force", False)))
+        rep = dm.daily_update(today, source="auto", force=bool(getattr(args, "force", False)))
         stage = "scan"
         res = run_scan(today)
         stage = "push"
@@ -258,6 +287,9 @@ def cmd_daily(args) -> int:
         _record_push(today, scan_digest(res))
         return EXIT_OK
     except Exception as exc:  # noqa: BLE001 - 全局异常告警
+        if _assumed_holiday(cal, today, stage, exc):
+            logger.warning("%d 是外推的暂定交易日且没有当日行情：视为休市，安静退出（%s）", today, str(exc)[:160])
+            return EXIT_OK
         logger.exception("daily 失败（阶段 %s）", stage)
         nt.send_alert(stage, exc)
         return EXIT_ERROR
@@ -269,6 +301,7 @@ def cmd_catchup(args) -> int:
     stage = "update"
     rep = None
     res = None
+    cal = None
     try:
         cal = dm.get_calendar()
         if not cal.is_open(today):
@@ -280,6 +313,8 @@ def cmd_catchup(args) -> int:
             return EXIT_ERROR
         if int(state.get("last_update_date") or 0) != today:
             dm.refresh_meta_safe()
+            if not dm.bs_wait_ready(today):
+                raise dm.DataSourceError(f"BaoStock 的 {today} 数据到 {config.BS_READY_DEADLINE} 仍未就绪")
             rep = dm.daily_update(today, source="bs")
             stage = "scan"
             res = run_scan(today)
@@ -296,6 +331,10 @@ def cmd_catchup(args) -> int:
                 return EXIT_ERROR
             _record_push(today, scan_digest(res))
         stage = "check"
+        if not dm.bs_wait_ready(today):
+            logger.warning(
+                "BaoStock 的 %s 数据到 %s 仍未就绪，每日抽检改查上一个交易日", today, config.BS_READY_DEADLINE
+            )
         check = dm.daily_sample_check(today, rep)
         if check.get("systemic"):
             fresh = run_scan(today)
@@ -309,6 +348,9 @@ def cmd_catchup(args) -> int:
                 logger.info("抽检发现系统性问题，但重新扫描后结果未变化，不发送更正推送")
         return EXIT_OK
     except Exception as exc:  # noqa: BLE001 - 全局异常告警
+        if _assumed_holiday(cal, today, stage, exc):
+            logger.warning("%d 是外推的暂定交易日且没有当日行情：视为休市，安静退出（%s）", today, str(exc)[:160])
+            return EXIT_OK
         logger.exception("catchup 失败（阶段 %s）", stage)
         nt.send_alert(stage, exc)
         return EXIT_ERROR
@@ -335,15 +377,30 @@ def format_reconcile(result: dict) -> str:
     return "\n".join(lines)
 
 
+def strategy_health_md(date: int) -> str:
+    """每周策略体检（STRATEGIES §6.4）：失败只记日志，不影响对账周报。"""
+    try:
+        panel = dm.load_panel(n_bars=int(config.STRATEGY.LIVE_LOAD_BARS))
+        rows = sv.strategy_health(panel)
+        return nt.format_strategy_health(rows, date=date)
+    except Exception as exc:  # noqa: BLE001 - 体检失败不影响周报
+        logger.warning("策略体检失败：%s", exc)
+        return ""
+
+
 def cmd_reconcile(args) -> int:
-    """周六全量对账（§3.6）并推送对账周报。"""
+    """周六全量对账（§3.6）并推送对账周报；附策略体检（§6.4）。"""
     try:
         result = dm.reconcile()
     except Exception as exc:  # noqa: BLE001 - 全局异常告警
         logger.exception("reconcile 失败")
         nt.send_alert("reconcile", exc)
         return EXIT_ERROR
-    nt.send_report(f"对账周报 {result['date']}", format_reconcile(result))
+    report = format_reconcile(result)
+    health = strategy_health_md(int(result["date"]))
+    if health:
+        report = report + "\n\n" + health
+    nt.send_report(f"对账周报 {result['date']}", report)
     return EXIT_OK
 
 
@@ -405,6 +462,17 @@ def backtest_md(res) -> str:
         f"- 信号 {s.get('n_signals')} 个（已成交 {s.get('n_signals_filled')} 个）· 跳过 {s.get('skipped_total')} 个",
         f"- 审计：{'通过' if (res.audit or {}).get('ok') else '未执行'}",
     ]
+    by_strategy = s.get("by_strategy")
+    if isinstance(by_strategy, dict) and by_strategy:
+        lines.append("")
+        lines.append("### 分策略统计")
+        for name, item in by_strategy.items():
+            lines.append(
+                f"- {name}：{int(item.get('n_trades', 0))} 笔 · 胜率 {float(item.get('win_rate', 0.0)) * 100:.1f}%"
+                f" · 期望 R {float(item.get('expectancy_r', 0.0)):.2f}"
+                f" · Profit Factor {float(item.get('profit_factor', 0.0)):.2f}"
+                f" · 最大连续亏损 {int(item.get('max_consec_losses', 0))}"
+            )
     if res.robustness is not None:
         lines.append("")
         lines.append("### 稳健性检验结论")
@@ -412,14 +480,31 @@ def backtest_md(res) -> str:
     return "\n".join(lines)
 
 
+def parse_strategy_arg(value) -> list[str]:
+    """解析 ``--strategy``：``all`` → 全部已注册策略；缺省 → ``config.ACTIVE_STRATEGIES``；否则逗号分隔的名字。"""
+    text = str(value or "").strip()
+    if text == "all":
+        return list(strategies.STRATEGY_NAMES)
+    if not text:
+        return list(config.ACTIVE_STRATEGIES)
+    names = [part.strip() for part in text.split(",") if part.strip()]
+    for name in names:
+        if not strategies.is_registered(name):
+            raise ValueError(f"未注册的策略：{name}（已注册：{', '.join(strategies.STRATEGY_NAMES)}）")
+    if not names:
+        raise ValueError("--strategy 不能为空")
+    return names
+
+
 def cmd_backtest(args) -> int:
-    """回测（§4.10 / §4.11 / §4.12）：内存估算 → backtest → 审计 → 写报告 → 可选稳健性检验与推送。"""
+    """回测（§4.10 / §4.11 / §4.12 / §2.6）：内存估算 → backtest → 审计 → 写报告 → 可选稳健性检验与推送。"""
     stage = "backtest"
     try:
         start, end = int(args.start), int(args.end)
         if end <= start:
             logger.error("回测区间非法：%s–%s", start, end)
             return EXIT_ERROR
+        names = parse_strategy_arg(getattr(args, "strategy", None))
         meta = dm._load_meta()
         n_codes = int(len(meta)) if meta is not None else 0
         n_bars = _trading_days_between(start, end)
@@ -432,16 +517,23 @@ def cmd_backtest(args) -> int:
             return EXIT_ERROR
         logger.info("回测内存估算 %.1fMB（%d 只 × %d 个交易日）", estimate, n_codes, n_bars)
         panel = dm.load_panel(n_bars=int(config.STRATEGY.RETENTION_BARS), end_date=end)
+        dm.trim_memory()  # 先把读取阶段释放的堆页还给系统，再计算特征（T12-1 的 480MB 预算）
         res = ve.backtest(
             panel, start, end, config.STRATEGY, config.RISK, config.BACKTEST, float(config.CAPITAL),
-            regime_on=not bool(getattr(args, "no_regime", False)),
+            regime_on=not bool(getattr(args, "no_regime", False)), strategies=names,
         )
+        dm.trim_memory()
         res.audit = ve.audit_trades(res, panel, config.STRATEGY, config.RISK, config.BACKTEST)
         if bool(getattr(args, "robust", False)):
             stage = "robust"
-            res.robustness = ve.robustness(
-                panel, start, end, config.STRATEGY, config.RISK, config.BACKTEST, float(config.CAPITAL)
-            )
+            if len(names) == 1 and names[0] == "vcp":
+                res.robustness = ve.robustness(
+                    panel, start, end, config.STRATEGY, config.RISK, config.BACKTEST, float(config.CAPITAL)
+                )
+            elif len(names) == 1:
+                res.robustness = sv.robustness_for(names[0], panel, start, end, float(config.CAPITAL))
+            else:
+                logger.warning("多策略组合不做稳健性检验（请用单个策略：--strategy <名称> --robust）")
         stage = "report"
         out = _write_backtest_report(res)
         if bool(getattr(args, "push", False)):
@@ -478,6 +570,63 @@ def cmd_notify_test(args) -> int:
 # ---------------------------------------------------------------------------
 
 
+def cmd_strategy_list(args) -> int:
+    """列出已注册的策略、验证状态、是否启用（STRATEGIES §7）。"""
+    del args
+    statuses = sv.load_status()
+    enabled = [str(name) for name in config.ACTIVE_STRATEGIES]
+    lines = ["策略列表（名称 · 中文名 · 验证状态 · 已测试版本数 · 是否启用）："]
+    for name in strategies.STRATEGY_NAMES:
+        strat = strategies.get_strategy(name)
+        record = statuses.get(name) or {}
+        status = str(record.get("status") or "未验证")
+        versions = record.get("versions_tested", "-")
+        flag = "已启用" if name in enabled else "未启用"
+        lines.append(f"- {name} · {strat.label} · {status} · 版本 {versions} · {flag}")
+    lines.append(f"当前启用：{', '.join(enabled)}")
+    print("\n".join(lines))
+    return EXIT_OK
+
+
+def cmd_strategy_validate(args) -> int:
+    """按 STRATEGIES §6 验证策略并更新 ``STATUS.json``（``<名称>|all``）。"""
+    stage = "validate"
+    try:
+        target = str(getattr(args, "name", "all") or "all").strip()
+        if target == "all":
+            names = list(strategies.STRATEGY_NAMES)
+        else:
+            if not strategies.is_registered(target):
+                raise ValueError(f"未注册的策略：{target}（已注册：{', '.join(strategies.STRATEGY_NAMES)}）")
+            names = [target]
+        end_arg = getattr(args, "end", None)
+        panel = dm.load_panel(n_bars=int(config.STRATEGY.RETENTION_BARS), end_date=int(end_arg) if end_arg else None)
+        dm.trim_memory()
+        start = int(panel.dates[0]) if getattr(args, "start", None) is None else int(args.start)
+        end = int(panel.dates[-1]) + 1 if end_arg is None else int(end_arg)
+        capital = float(config.CAPITAL)
+        logger.info("策略验证：%s，区间 %d–%d，本金 %.0f", ",".join(names), start, end, capital)
+        results: dict[str, dict] = {}
+        for name in names:
+            results[name] = sv.validate_strategy(name, panel, start, end, capital)
+        sv.write_compare()
+        lines = [f"策略验证完成：区间 {start}–{end}"]
+        for name in names:
+            item = results[name]
+            m = item["metrics"]
+            lines.append(
+                f"- {name} · {item['label']} · {item['status']} · 样本外 {m['oos_n']} 笔 · 期望 R "
+                f"{float(m['oos_expectancy']):+.2f} · 最大回撤 {float(m['max_drawdown']) * 100:.1f}% · "
+                f"版本 {item['versions_tested']}"
+            )
+        print("\n".join(lines))
+        return EXIT_OK
+    except Exception as exc:  # noqa: BLE001 - 全局异常告警
+        logger.exception("strategy-validate 失败（阶段 %s）", stage)
+        nt.send_alert(stage, exc)
+        return EXIT_ERROR
+
+
 def build_parser() -> argparse.ArgumentParser:
     """构建 CLI 解析器（§6.1）。"""
     parser = argparse.ArgumentParser(prog="main.py", description="A 股主板 VCP 收盘选股 + 条件单推送系统")
@@ -506,7 +655,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt.add_argument("--robust", action="store_true", help="运行稳健性检验（§4.12）")
     p_bt.add_argument("--no-regime", action="store_true", help="关闭市场风险闸门")
     p_bt.add_argument("--push", action="store_true", help="推送回测摘要")
+    p_bt.add_argument(
+        "--strategy", default=None,
+        help="策略名（可逗号分隔多个）或 all；缺省用 config.ACTIVE_STRATEGIES（STRATEGIES §2.6）",
+    )
     p_bt.set_defaults(func=cmd_backtest)
+
+    p_list = sub.add_parser("strategy-list", help="列出已注册的策略、验证状态、是否启用")
+    p_list.set_defaults(func=cmd_strategy_list)
+
+    p_val = sub.add_parser("strategy-validate", help="按 STRATEGIES §6 验证策略并更新状态")
+    p_val.add_argument("name", help="策略名或 all")
+    p_val.add_argument("--start", type=int, default=None, help="起始日期 yyyymmdd（缺省 = 面板首日）")
+    p_val.add_argument("--end", type=int, default=None, help="结束日期 yyyymmdd（不含，缺省 = 最新交易日之后）")
+    p_val.set_defaults(func=cmd_strategy_validate)
 
     p_notify = sub.add_parser("notify-test", help="发送测试消息")
     p_notify.set_defaults(func=cmd_notify_test)

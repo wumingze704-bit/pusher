@@ -41,6 +41,28 @@ BS_TIMEOUT: float = 30.0  # BaoStock socket 超时（秒）
 BS_MIN_INTERVAL: float = 0.05  # BaoStock 相邻请求最小间隔（秒）
 BS_RELOGIN_EVERY: int = 200  # BaoStock 每 N 次请求主动重新登录
 BS_RETRIES: int = 3  # BaoStock 失败后的退避重试次数
+# 每日快照的数据源链（T07A / DECISION.md）：按顺序尝试，失败或未通过校验就换下一个，"bs" 永远在最后
+SNAPSHOT_SOURCES: tuple[str, ...] = ("tx", "em", "sina", "bs")
+TX_BATCH: int = 60  # 腾讯行情每批代码数
+TX_INTERVAL: float = 0.2  # 腾讯行情批次间隔（秒）
+SINA_BATCH: int = 200  # 新浪行情每批代码数
+SINA_INTERVAL: float = 0.5  # 新浪行情批次间隔（秒）
+# BaoStock 调度的实测参数（T07A / reports/probe/DECISION.md）：单只单日请求耗时。
+# 初版用探测时的单日中位数 + 0.05 秒 = 0.6609；复核发现探测时是冷会话（含 32.7 秒长尾），
+# 全市场实测 3,186 只 / 901.56 秒 = 0.2829 秒/只（见 TEST_REPORT T07A-4），故改为实测均值 0.2829。
+BS_SEC_PER_CODE: float = 0.2829
+BS_WORKERS: int = 1  # BaoStock 全市场拉取的进程数（1 或 3）
+BS_READY_SAMPLE: int = 50  # 就绪检查抽样的股票数
+BS_READY_MIN: float = 0.98  # 就绪比例下限
+BS_READY_RETRY_MIN: int = 15  # 未就绪时等待的分钟数
+BS_READY_DEADLINE: str = "21:00"  # 北京时间，超过该时刻仍未就绪就放弃
+RECONCILE_GROUPS: int = 1  # 对账分组数（1 = 一次全量；5 = 每个交易日 1 组）
+BS_PUSH_MINUTES: float = 40.0  # 估算耗时超过该分钟数时，拉取开始前推送预计完成时间
+
+# 策略切换（STRATEGIES §2.5）：改这一行即可切换；可以同时启用多个，排在前面的优先
+ACTIVE_STRATEGIES: tuple[str, ...] = ("vcp",)
+STRATEGY_PARAMS: dict[str, dict] = {}  # 按策略名覆盖参数，只允许 §6.3 规定的调整（key_params）
+SHADOW_ALL_STRATEGIES: bool = True  # 每天为全部已注册策略计算影子交易，用于每周的策略体检
 
 _HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
@@ -235,6 +257,11 @@ class Paths:
             log_dir=base / "logs",
             report_dir=base / "reports",
         )
+
+    @property
+    def strategies_dir(self) -> Path:
+        """策略验证报告目录（STRATEGIES §6.2：``reports/strategies/``）。"""
+        return Path(self.report_dir) / "strategies"
 
 
 STRATEGY = StrategyParams()
@@ -573,6 +600,42 @@ def _validate_runtime() -> None:
         f"BS_RELOGIN_EVERY 必须是正整数：{BS_RELOGIN_EVERY!r}",
     )
     _require(isinstance(BS_RETRIES, int) and BS_RETRIES >= 0, f"BS_RETRIES 必须是非负整数：{BS_RETRIES!r}")
+    _require(
+        bool(SNAPSHOT_SOURCES) and all(name in ("em", "tx", "sina", "bs") for name in SNAPSHOT_SOURCES),
+        f"SNAPSHOT_SOURCES 只能包含 em / tx / sina / bs：{SNAPSHOT_SOURCES!r}",
+    )
+    _require(SNAPSHOT_SOURCES[-1] == "bs", f"SNAPSHOT_SOURCES 的最后一项必须是 bs：{SNAPSHOT_SOURCES!r}")
+    _require(TX_BATCH >= 1 and TX_INTERVAL >= 0, f"TX_BATCH / TX_INTERVAL 非法：{TX_BATCH}/{TX_INTERVAL}")
+    _require(SINA_BATCH >= 1 and SINA_INTERVAL >= 0, f"SINA_BATCH / SINA_INTERVAL 非法：{SINA_BATCH}/{SINA_INTERVAL}")
+    _require(BS_SEC_PER_CODE >= 0, f"BS_SEC_PER_CODE 必须 ≥ 0：{BS_SEC_PER_CODE}")
+    _require(BS_WORKERS in (1, 2, 3), f"BS_WORKERS 只能是 1 / 2 / 3：{BS_WORKERS}")
+    _require(BS_READY_SAMPLE >= 1, f"BS_READY_SAMPLE 必须 ≥ 1：{BS_READY_SAMPLE}")
+    _require(0 < BS_READY_MIN <= 1, f"BS_READY_MIN 必须在 (0, 1] 内：{BS_READY_MIN}")
+    _require(BS_READY_RETRY_MIN >= 1, f"BS_READY_RETRY_MIN 必须 ≥ 1：{BS_READY_RETRY_MIN}")
+    _require(bool(_HHMM_RE.match(str(BS_READY_DEADLINE))), f"BS_READY_DEADLINE 必须是 HH:MM：{BS_READY_DEADLINE!r}")
+    _require(RECONCILE_GROUPS in (1, 5), f"RECONCILE_GROUPS 只能是 1 或 5：{RECONCILE_GROUPS}")
+    _require(BS_PUSH_MINUTES >= 0, f"BS_PUSH_MINUTES 必须 ≥ 0：{BS_PUSH_MINUTES}")
+
+
+def _validate_strategies() -> None:
+    """校验策略切换相关的模块级配置（STRATEGIES §2.5）。"""
+    _require(
+        isinstance(ACTIVE_STRATEGIES, (tuple, list)) and len(ACTIVE_STRATEGIES) >= 1,
+        "ACTIVE_STRATEGIES 必须是非空序列（例如 (\"vcp\",)）",
+    )
+    _require(
+        all(isinstance(name, str) and name.strip() for name in ACTIVE_STRATEGIES),
+        f"ACTIVE_STRATEGIES 的每一项必须是非空字符串：{ACTIVE_STRATEGIES!r}",
+    )
+    _require(
+        len(set(ACTIVE_STRATEGIES)) == len(ACTIVE_STRATEGIES),
+        f"ACTIVE_STRATEGIES 不能有重复项：{ACTIVE_STRATEGIES!r}",
+    )
+    _require(isinstance(STRATEGY_PARAMS, dict), "STRATEGY_PARAMS 必须是 {策略名: {参数: 值}} 字典")
+    for name, overrides in STRATEGY_PARAMS.items():
+        _require(isinstance(name, str) and bool(name), f"STRATEGY_PARAMS 的策略名非法：{name!r}")
+        _require(isinstance(overrides, dict), f"STRATEGY_PARAMS[{name}] 必须是字典")
+    _require(isinstance(SHADOW_ALL_STRATEGIES, bool), "SHADOW_ALL_STRATEGIES 必须是 bool")
 
 
 def validate() -> None:
@@ -585,6 +648,7 @@ def validate() -> None:
     _validate_risk(RISK)
     _validate_backtest(BACKTEST)
     _validate_runtime()
+    _validate_strategies()
 
 
 # 启动时自动加载项目根目录的 .env（不存在时静默跳过）

@@ -33,6 +33,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+import requests
 
 import config
 
@@ -64,6 +65,10 @@ MAIN_BOARD_PREFIXES: tuple[str, ...] = ("600", "601", "603", "605", "000", "001"
 _BS_BACKOFF_BASE = 1.0  # §2.4 B4：退避 1s、2s、4s（第 k 次重试等待 base × 2^(k-1)）
 _CALENDAR_HISTORY_DAYS = 2555  # 回看约 7 年自然日，覆盖 RETENTION_BARS=1250 个交易日
 _CALENDAR_FORWARD_DAYS = 30  # §3.2：日历至少覆盖到今天 + 30 个自然日
+# 数据源只返回到当年年底（跨年休市安排未发布）时，向后外推"暂定交易日"时排除的固定节假日（月, 日）
+_CALENDAR_FIXED_HOLIDAYS: tuple[tuple[int, int], ...] = (
+    (1, 1), (5, 1), (5, 2), (5, 3), (10, 1), (10, 2), (10, 3), (10, 4), (10, 5), (10, 6), (10, 7),
+)
 
 
 def _today() -> int:
@@ -359,6 +364,7 @@ class Calendar:
     covers_until: int = 0  # 日历覆盖到的最后自然日（yyyymmdd）
     source: str = ""
     all_dates: np.ndarray | None = None  # 数据源返回的全部自然日（用于持久化 is_open=0 的行）
+    assumed_from: int = 0  # 外推的"暂定交易日"起点（0 = 没有外推，全部由数据源确认）
 
     def __post_init__(self) -> None:
         self.dates = np.unique(np.asarray(self.dates, dtype=np.int32))
@@ -400,8 +406,41 @@ class Calendar:
         return int(self.dates[-1]) if self.dates.size else 0
 
 
+def _extend_calendar_forward(today: int, dates: np.ndarray, flags: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
+    """数据源只返回到当年年底时，把日历向后外推到 ``today + _CALENDAR_FORWARD_DAYS``（§3.2）。
+
+    外推规则：周一到周五开市，排除固定节假日（`_CALENDAR_FIXED_HOLIDAYS`）；返回
+    ``(全部自然日, is_open 标记, 首个外推日期)``。有外推时第三个返回值 > 0，数据源发布真实日历后会被覆盖。
+    """
+    raw_dates = np.unique(np.asarray(dates, dtype=np.int32))
+    if raw_dates.size == 0:
+        return raw_dates, np.zeros(0, dtype=np.int8), 0
+    last = int(raw_dates.max())
+    target = _shift_days(int(today), int(_CALENDAR_FORWARD_DAYS))
+    if last >= target:
+        return raw_dates, np.asarray(flags, dtype=np.int8), 0
+    open_set = {int(d) for d, f in zip(raw_dates.tolist(), np.asarray(flags).astype(int).tolist()) if f == 1}
+    extra_dates: list[int] = []
+    extra_open: set[int] = set()
+    day = _shift_days(last, 1)
+    while day <= target:
+        extra_dates.append(day)
+        weekday = datetime.strptime(str(day), "%Y%m%d").weekday()
+        if weekday < 5 and (day // 100 % 100, day % 100) not in _CALENDAR_FIXED_HOLIDAYS:
+            extra_open.add(day)
+        day = _shift_days(day, 1)
+    all_dates = np.unique(np.concatenate([raw_dates, np.asarray(extra_dates, dtype=np.int32)]))
+    open_days = np.asarray(sorted(open_set | extra_open), dtype=np.int32)
+    new_flags = np.isin(all_dates, open_days).astype(np.int8)
+    return all_dates, new_flags, _shift_days(last, 1)
+
+
 def _fetch_calendar_baostock(today: int) -> Calendar:
-    """BaoStock query_trade_dates：返回区间内每个自然日的 is_trading_day 标记。"""
+    """BaoStock query_trade_dates：返回区间内每个自然日的 is_trading_day 标记。
+
+    数据源只返回到当年年底（跨年休市安排未发布）时，向后外推"暂定交易日"到 today + 30 个自然日
+    （见 ``_extend_calendar_forward``；``Calendar.assumed_from`` 记录外推起点）。
+    """
     start = _shift_days(today, -_CALENDAR_HISTORY_DAYS)
     end = _shift_days(today, _CALENDAR_FORWARD_DAYS)
     with bs_session():
@@ -413,11 +452,13 @@ def _fetch_calendar_baostock(today: int) -> Calendar:
     open_days = dates[flags.astype(int) == 1]
     if open_days.size == 0:
         raise DataSourceError("query_trade_dates 没有交易日")
+    all_dates, open_flags, assumed_from = _extend_calendar_forward(int(today), dates, flags)
     return Calendar(
-        dates=open_days,
-        covers_until=int(dates.max()),
-        source="baostock",
-        all_dates=np.unique(dates),
+        dates=all_dates[open_flags == 1],
+        covers_until=int(all_dates.max()),
+        source="baostock+assumed" if assumed_from else "baostock",
+        all_dates=all_dates,
+        assumed_from=int(assumed_from),
     )
 
 
@@ -449,7 +490,11 @@ def _save_calendar(cal: Calendar) -> None:
     )
     table = pa.table({"date": pa.array(all_dates, pa.int32()), "is_open": pa.array(is_open, pa.int8())})
     table = table.cast(CALENDAR_SCHEMA).replace_schema_metadata(
-        {"covers_until": str(int(cal.covers_until)), "source": str(cal.source)}
+        {
+            "covers_until": str(int(cal.covers_until)),
+            "source": str(cal.source),
+            "assumed_from": str(int(cal.assumed_from)),
+        }
     )
     _write_atomic(table, config.PATHS.calendar_file)
 
@@ -471,7 +516,29 @@ def _load_calendar() -> Calendar | None:
     if open_days.size == 0:
         return None
     covers_until = int(meta.get("covers_until", int(days.max())))
-    return Calendar(dates=open_days, covers_until=covers_until, source=meta.get("source", "cache"), all_dates=days)
+    assumed_from = int(meta.get("assumed_from", 0) or 0)
+    return Calendar(
+        dates=open_days, covers_until=covers_until, source=meta.get("source", "cache"), all_dates=days,
+        assumed_from=assumed_from,
+    )
+
+
+def is_assumed_trading_day(cal: Calendar | None, day: int) -> bool:
+    """``day`` 是否属于外推的"暂定交易日"（日历数据源还没有覆盖到这一天）。"""
+    if cal is None:
+        return False
+    return bool(int(getattr(cal, "assumed_from", 0) or 0)) and int(day) >= int(cal.assumed_from)
+
+
+def is_no_market_today(exc: BaseException | None) -> bool:
+    """异常是否表示"今天没有行情"（快照时间戳不是今天 / 疑似旧数据）。
+
+    用于在"外推的暂定交易日"上区分休市（安静退出）与真正的故障（告警）。
+    """
+    if exc is None:
+        return False
+    text = str(exc)
+    return any(key in text for key in ("时间戳不是", "疑似旧数据"))
 
 
 def get_calendar(refresh: bool = True) -> Calendar:
@@ -828,16 +895,24 @@ def _empty_last_rows() -> pd.DataFrame:
     )
 
 
-_SCAN_BATCH_ROWS: int = 65536  # 流式扫描 daily.parquet 的批大小（单线程，约 2.6MB/批）
+_SCAN_BATCH_ROWS: int = 16384  # 流式扫描 daily.parquet 的批大小（单线程；小批 + 释放内存池，峰值不随文件增大）
 
 
 def _iter_file_batches(path: Path, columns: list[str] | None = None):
-    """按小批单线程流式读取 daily.parquet，用于控制内存峰值（``columns=None`` 时转为 SCHEMA 表）。"""
+    """按小批单线程流式读取 daily.parquet，用于控制内存峰值（``columns=None`` 时转为 SCHEMA 表）。
+
+    每批之后把 Arrow 内存池中已释放的页还给操作系统：否则内存池只增不减，峰值会随行数上涨。
+    """
     reader = pq.ParquetFile(path)
     try:
-        for batch in reader.iter_batches(batch_size=_SCAN_BATCH_ROWS, columns=columns, use_threads=False):
-            table = pa.Table.from_batches([batch])
-            yield table if columns is not None else table.cast(SCHEMA)
+        for group in range(reader.num_row_groups):
+            for batch in reader.iter_batches(
+                batch_size=_SCAN_BATCH_ROWS, row_groups=[group], columns=columns, use_threads=False
+            ):
+                table = pa.Table.from_batches([batch])
+                yield table if columns is not None else table.cast(SCHEMA)
+                del table, batch
+            _release_arrow_memory()
     finally:
         reader.close()
 
@@ -861,6 +936,27 @@ def _release_arrow_memory() -> None:
         pa.default_memory_pool().release_unused()
     except Exception:  # noqa: BLE001 - 释放失败不影响功能
         logger.debug("Arrow 内存池释放失败", exc_info=True)
+
+
+def trim_memory() -> None:
+    """回收 Python 引用并让 glibc 把空闲堆页还给操作系统（Linux 的 ``malloc_trim``；其他平台无操作）。
+
+    宽表/特征分阶段分配时会留下已释放但仍驻留的堆页；在分阶段之间调用可以把后续阶段的峰值压下来
+    （T04-1 / T12-1 的内存验收）。
+    """
+    _release_arrow_memory()
+    try:
+        import gc
+
+        gc.collect()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:  # noqa: BLE001 - 非 Linux 平台没有 malloc_trim
+        pass
 
 
 def _update_latest(latest: dict[int, tuple[int, int, int]], codes, dates, close, volume) -> None:
@@ -1155,9 +1251,12 @@ def _lim_bits(high_c, low_c, close_c, preclose_c, pct: int) -> np.ndarray:
     return bits
 
 
-def _fill_forward(values: np.ndarray, traded: np.ndarray) -> np.ndarray:
-    """停牌日前值填充（§3.7 第 4 步）：``traded=False`` 的行沿用上一行，第 0 行保持不变。"""
-    out = np.array(values, copy=True)
+def _fill_forward(values: np.ndarray, traded: np.ndarray, *, copy: bool = True) -> np.ndarray:
+    """停牌日前值填充（§3.7 第 4 步）：``traded=False`` 的行沿用上一行，第 0 行保持不变。
+
+    ``copy=False`` 时就地修改 ``values``（load_panel 用，省掉一份宽表副本）。
+    """
+    out = np.array(values, copy=True) if copy else values
     for t in range(1, out.shape[0]):
         hold = ~traded[t]
         if hold.any():
@@ -1190,8 +1289,8 @@ def _panel_dates(
 
 def _listed_days_matrix(dates: np.ndarray, starts: np.ndarray, axis: np.ndarray) -> np.ndarray:
     """listed_days（int16）：每只股票在交易日轴 ``axis`` 上从上市日到当天的交易日数。"""
-    pos = np.searchsorted(axis, np.asarray(dates, dtype=np.int64), side="left")
-    out = pos[:, None] - np.asarray(starts, dtype=np.int64)[None, :] + 1
+    pos = np.searchsorted(axis, np.asarray(dates, dtype=np.int64), side="left").astype(np.int32)
+    out = pos[:, None] - np.asarray(starts, dtype=np.int32)[None, :] + np.int32(1)
     np.clip(out, 0, np.iinfo(np.int16).max, out=out)
     return out.astype(np.int16)
 
@@ -1224,117 +1323,202 @@ def _panel_listed_days(
 
 
 
+_PANEL_FILL_COLUMNS: tuple[str, ...] = _PANEL_OHLC + ("g", "close_raw", "preclose_raw", "is_st")
+_PANEL_STREAM_COLUMNS: tuple[str, ...] = (
+    "date", "open", "high", "low", "close", "preclose", "volume", "amount", "is_st",
+)
+
+
+def _gbase_map() -> dict[int, float]:
+    """g_base.parquet → ``{code: g_base}``（没有文件时为空字典）。"""
+    gbase = read_gbase()
+    if len(gbase) == 0:
+        return {}
+    return {int(c): float(g) for c, g in zip(gbase["code"], gbase["g_base"])}
+
+
+def _history_dates(path: Path) -> np.ndarray:
+    """daily.parquet 中出现过的全部交易日（升序）：按小块读 date 列，内存有界。"""
+    parts: list[np.ndarray] = []
+    for table in _iter_file_batches(path, ["date"]):
+        parts.append(np.unique(table.column("date").to_numpy(zero_copy_only=False)))
+    if not parts:
+        return np.empty(0, dtype=np.int64)
+    return np.unique(np.concatenate(parts))
+
+
+def _window_codes(path: Path, d0: int, d1: int) -> np.ndarray:
+    """窗口 ``[d0, d1]`` 内出现过的代码（升序去重）；按小块流式读取，内存有界。"""
+    parts: list[np.ndarray] = []
+    for table in _iter_file_batches(path, ["code", "date"]):
+        dates = table.column("date").to_numpy(zero_copy_only=False)
+        mask = (dates >= d0) & (dates <= d1)
+        if mask.any():
+            parts.append(np.unique(table.column("code").to_numpy(zero_copy_only=False)[mask]))
+    if not parts:
+        return np.empty(0, dtype=np.int32)
+    return np.unique(np.concatenate(parts)).astype(np.int32)
+
+
+def _wide_arrays(t_len: int, n_codes: int) -> dict[str, np.ndarray]:
+    """面板宽表的初始数组（T × N）；停牌位置由前值填充、成交量为 0。"""
+    return {
+        "open": np.full((t_len, n_codes), np.nan, dtype=np.float32),
+        "high": np.full((t_len, n_codes), np.nan, dtype=np.float32),
+        "low": np.full((t_len, n_codes), np.nan, dtype=np.float32),
+        "close": np.full((t_len, n_codes), np.nan, dtype=np.float32),
+        "volume": np.zeros((t_len, n_codes), dtype=np.float32),
+        "amount": np.zeros((t_len, n_codes), dtype=np.float32),
+        "g": np.ones((t_len, n_codes), dtype=np.float64),
+        "close_raw": np.zeros((t_len, n_codes), dtype=np.int32),
+        "preclose_raw": np.zeros((t_len, n_codes), dtype=np.int32),
+        "lim": np.zeros((t_len, n_codes), dtype=np.uint8),
+        "traded": np.zeros((t_len, n_codes), dtype=bool),
+        "is_st": np.zeros((t_len, n_codes), dtype=bool),
+    }
+
+
+def _log_g_anomalies(anomalies: list[tuple[int, float]]) -> None:
+    """把复权比例异常写入日志（§3.3：由 pending_verify 重拉校验）。"""
+    if not anomalies:
+        return
+    bad_codes = sorted({code for code, _ in anomalies})
+    logger.warning(
+        "复权比例异常 %d 行（r < %.3f 或 > %.0f，应由 BaoStock 重拉校验）：代码 %s%s",
+        len(anomalies),
+        G_ANOMALY_MIN,
+        G_ANOMALY_MAX,
+        bad_codes[:10],
+        "…" if len(bad_codes) > 10 else "",
+    )
+
+
+def _stream_panel(path: Path, dates: np.ndarray, codes: np.ndarray, arrays: dict[str, np.ndarray]):
+    """单遍流式读取：推导每行的 ``G``（§3.3）并直接写入宽表，不在内存里保留长表行。
+
+    与 ``compute_g`` 逐位一致：同一 code 内按 ``G_s = G_{s-1} × r_s`` 顺序累乘，跨批次的代码
+    用批次末尾的累计值续乘（float64 乘法顺序不变）；后复权 ``P^h = raw × G``、``V^h = volume / G``。
+    返回 ``(first_dates, anomalies)``。
+    """
+    base = _gbase_map()
+    first_dates: dict[int, int] = {}
+    anomalies: list[tuple[int, float]] = []
+    carry_code, carry_close, carry_g = -1, 0.0, 1.0
+    columns = ["code", "date", "close", "preclose", "open", "high", "low", "volume", "amount", "is_st"]
+    lo, hi = int(dates[0]), int(dates[-1])
+    for table in _iter_file_batches(path, columns):
+        full_codes = table.column("code").to_numpy(zero_copy_only=False)
+        dates_col = table.column("date").to_numpy(zero_copy_only=False)
+        close = table.column("close").to_numpy(zero_copy_only=False).astype(np.float64)
+        pre = table.column("preclose").to_numpy(zero_copy_only=False).astype(np.float64)
+        n = full_codes.size
+        if n == 0:
+            continue
+        if int(full_codes[0]) < carry_code:
+            raise DataSourceError("daily.parquet 未按 code 升序排列，无法加载面板")
+        prev_close = np.empty(n, dtype=np.float64)
+        prev_close[0] = carry_close
+        prev_close[1:] = close[:-1]
+        same = np.empty(n, dtype=bool)
+        same[0] = int(full_codes[0]) == carry_code
+        same[1:] = full_codes[1:] == full_codes[:-1]
+        if not same[0]:
+            first_dates[int(full_codes[0])] = int(dates_col[0])
+        for pos in np.flatnonzero(~same[1:]) + 1:
+            first_dates[int(full_codes[pos])] = int(dates_col[pos])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            raw_ratio = prev_close / pre
+        ok = same & (pre > 0) & (prev_close > 0) & np.isfinite(raw_ratio)
+        ratio = np.where(ok, raw_ratio, 1.0)
+        for pos in np.flatnonzero(ok & ((raw_ratio < G_ANOMALY_MIN) | (raw_ratio > G_ANOMALY_MAX))):
+            anomalies.append((int(full_codes[pos]), float(raw_ratio[pos])))
+        g = np.empty(n, dtype=np.float64)
+        starts, ends = _code_runs(full_codes)
+        for start, end in zip(starts, ends):
+            seg = ratio[start:end].copy()
+            if int(start) == 0 and bool(same[0]):
+                seg[0] = carry_g * ratio[0]
+            else:
+                seg[0] = base.get(int(full_codes[start]), 1.0)
+            g[start:end] = np.cumprod(seg)
+        carry_code, carry_close, carry_g = int(full_codes[-1]), float(close[-1]), float(g[-1])
+        mask = (dates_col >= lo) & (dates_col <= hi)
+        if not mask.any():
+            continue
+        t_i = np.searchsorted(dates, dates_col[mask]).astype(np.int32)
+        c_j = np.searchsorted(codes, full_codes[mask]).astype(np.int32)
+        g_sel = g[mask]
+        open_ = table.column("open").to_numpy(zero_copy_only=False)[mask]
+        high = table.column("high").to_numpy(zero_copy_only=False)[mask]
+        low = table.column("low").to_numpy(zero_copy_only=False)[mask]
+        close_sel = table.column("close").to_numpy(zero_copy_only=False)[mask]
+        pre_sel = table.column("preclose").to_numpy(zero_copy_only=False)[mask]
+        vol = table.column("volume").to_numpy(zero_copy_only=False)[mask]
+        amt = table.column("amount").to_numpy(zero_copy_only=False)[mask]
+        st = table.column("is_st").to_numpy(zero_copy_only=False)[mask]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            for name, raw in (("open", open_), ("high", high), ("low", low), ("close", close_sel)):
+                arrays[name][t_i, c_j] = (raw.astype(np.float64) * g_sel / 100.0).astype(np.float32)
+            arrays["volume"][t_i, c_j] = (vol.astype(np.float64) / g_sel).astype(np.float32)
+        arrays["amount"][t_i, c_j] = amt.astype(np.float32)
+        arrays["g"][t_i, c_j] = g_sel
+        arrays["close_raw"][t_i, c_j] = close_sel
+        arrays["preclose_raw"][t_i, c_j] = pre_sel
+        arrays["lim"][t_i, c_j] = _lim_bits(high, low, close_sel, pre_sel, int(config.RISK.LIMIT_PCT))
+        arrays["traded"][t_i, c_j] = True
+        arrays["is_st"][t_i, c_j] = st != 0
+    return first_dates, anomalies
+
+
 def load_panel(n_bars: int | None = None, end_date: int | None = None) -> Panel:
     """加载 T×N 宽表面板（§3.3、§3.7；T04）。
 
-    - 先读全历史的 ``code, date, close, preclose`` 推导每行的累计复权因子 ``G``（固定锚点
-      ``g_base``，float64 顺序累乘），再截取目标日期范围；``n_bars`` 不同的两次加载在重叠
-      区间内逐位相等（N3 / Parity）。
+    - 按小块流式读取全历史推导每行的累计复权因子 ``G``（固定锚点 ``g_base``、float64 顺序累乘），
+      边推导边写入宽表，不在内存里保留长表行；结果与一次性读取再截取逐位相同，峰值内存远低于预算
+      （T04-1 的 300MB、T12-1 / T14-1 的 480MB）。
     - 日期轴取交易日历中的交易日（没有日历缓存时退回数据自身）；代码为窗口内有数据的股票。
     - 长表用 ``np.searchsorted`` 写入宽表（不用 ``pivot_table``）；停牌日价格沿用前值、
       成交量与成交额填 0、``traded=False``；后复权 OHLC 与复权成交量 ``V^h = volume / G``。
     """
     if n_bars is not None and int(n_bars) < 1:
         raise ValueError(f"n_bars 必须 ≥ 1：{n_bars}")
-    hist = read_daily(columns=["code", "date", "close", "preclose"])
-    if hist.num_rows == 0:
+    path = Path(config.PATHS.daily_file)
+    if not path.exists():
+        raise DataSourceError(f"数据文件不存在：{path.name}（请先执行冷启动）")
+    data_dates = _history_dates(path)
+    if data_dates.size == 0:
         raise DataSourceError("daily.parquet 为空，无法加载面板")
-    h_codes = hist.column("code").to_numpy(zero_copy_only=False)
-    h_dates = hist.column("date").to_numpy(zero_copy_only=False)
-    h_close = hist.column("close").to_numpy(zero_copy_only=False)
-    h_pre = hist.column("preclose").to_numpy(zero_copy_only=False)
-    del hist
-    data_dates = np.unique(h_dates)
-    anomalies = find_g_anomalies(h_codes, h_close, h_pre)
-    if anomalies:
-        bad_codes = sorted({code for code, _ in anomalies})
-        logger.warning(
-            "复权比例异常 %d 行（r < %.3f 或 > %.0f，应由 BaoStock 重拉校验）：代码 %s%s",
-            len(anomalies),
-            G_ANOMALY_MIN,
-            G_ANOMALY_MAX,
-            bad_codes[:10],
-            "…" if len(bad_codes) > 10 else "",
-        )
     cal = _load_calendar()
     dates = _panel_dates(data_dates, cal, end_date, n_bars)
     d0, d1 = int(dates[0]), int(dates[-1])
-    rows = np.flatnonzero((h_dates >= d0) & (h_dates <= d1))
-    if rows.size == 0:
+    codes = _window_codes(path, d0, d1)
+    if codes.size == 0:
         raise DataSourceError(f"日期范围 {d0}–{d1} 内没有行情数据")
-    g_all = compute_g(h_codes, h_close, h_pre, read_gbase())
-    starts_all, _ = _code_runs(h_codes)
-    first_dates = {int(c): int(d) for c, d in zip(h_codes[starts_all], h_dates[starts_all])}
-    r_codes = h_codes[rows]
-    r_dates = h_dates[rows]
-    r_close = h_close[rows]
-    r_pre = h_pre[rows]
-    r_g = g_all[rows]
-    del g_all
-    other = read_daily(columns=list(_PANEL_OTHER_COLUMNS), date_from=d0, date_to=d1)
-    if other.num_rows != rows.size:
-        raise DataSourceError("daily.parquet 行对齐失败：两次读取的行数不一致")
-    o_codes = other.column("code").to_numpy(zero_copy_only=False)
-    o_dates = other.column("date").to_numpy(zero_copy_only=False)
-    if not (np.array_equal(o_codes, r_codes) and np.array_equal(o_dates, r_dates)):
-        raise DataSourceError("daily.parquet 行对齐失败：两次读取的行顺序不一致")
-    r_open = other.column("open").to_numpy(zero_copy_only=False)
-    r_high = other.column("high").to_numpy(zero_copy_only=False)
-    r_low = other.column("low").to_numpy(zero_copy_only=False)
-    r_vol = other.column("volume").to_numpy(zero_copy_only=False)
-    r_amt = other.column("amount").to_numpy(zero_copy_only=False)
-    r_st = other.column("is_st").to_numpy(zero_copy_only=False)
-    del other
-    codes = np.unique(r_codes).astype(np.int32)
-    T, N = dates.size, codes.size
-    ti = np.searchsorted(dates, r_dates)
-    cj = np.searchsorted(codes, r_codes)
-    wide: dict[str, np.ndarray] = {}
-    with np.errstate(divide="ignore", invalid="ignore"):
-        for name, raw in (("open", r_open), ("high", r_high), ("low", r_low), ("close", r_close)):
-            buf = np.full((T, N), np.nan, dtype=np.float32)
-            buf[ti, cj] = (raw.astype(np.float64) * r_g / 100.0).astype(np.float32)
-            wide[name] = buf
-        volume = np.zeros((T, N), dtype=np.float32)
-        volume[ti, cj] = (r_vol.astype(np.float64) / r_g).astype(np.float32)
-    amount = np.zeros((T, N), dtype=np.float32)
-    amount[ti, cj] = r_amt.astype(np.float32)
-    g = np.ones((T, N), dtype=np.float64)
-    g[ti, cj] = r_g
-    close_raw = np.zeros((T, N), dtype=np.int32)
-    close_raw[ti, cj] = r_close
-    preclose_raw = np.zeros((T, N), dtype=np.int32)
-    preclose_raw[ti, cj] = r_pre
-    lim = np.zeros((T, N), dtype=np.uint8)
-    lim[ti, cj] = _lim_bits(r_high, r_low, r_close, r_pre, int(config.RISK.LIMIT_PCT))
-    traded = np.zeros((T, N), dtype=bool)
-    traded[ti, cj] = True
-    is_st = np.zeros((T, N), dtype=bool)
-    is_st[ti, cj] = r_st != 0
-    del r_codes, r_dates, r_open, r_high, r_low, r_close, r_pre, r_vol, r_amt, r_st, ti, cj, rows
-    for name in _PANEL_OHLC:
-        wide[name] = _fill_forward(wide[name], traded)
-    g = _fill_forward(g, traded)
-    close_raw = _fill_forward(close_raw, traded)
-    preclose_raw = _fill_forward(preclose_raw, traded)
-    is_st = _fill_forward(is_st, traded)
+    t_len, n_codes = dates.size, codes.size
+    arrays = _wide_arrays(t_len, n_codes)
+    first_dates, anomalies = _stream_panel(path, dates, codes, arrays)
+    _log_g_anomalies(anomalies)
+    traded = arrays["traded"]
+    for name in _PANEL_FILL_COLUMNS:
+        arrays[name] = _fill_forward(arrays[name], traded, copy=False)
     listed_days = _panel_listed_days(dates, codes, cal, _load_meta(), first_dates, data_dates)
-    logger.info("面板已加载：%d 个交易日 × %d 只股票（%d–%d，n_bars=%s）", T, N, d0, d1, n_bars)
+    logger.info("面板已加载：%d 个交易日 × %d 只股票（%d–%d，n_bars=%s）", t_len, n_codes, d0, d1, n_bars)
+    trim_memory()  # 把读取阶段的空闲堆页还给系统（后续特征计算沿用同一进程）
     return Panel(
         dates=dates,
         codes=codes,
-        open=wide["open"],
-        high=wide["high"],
-        low=wide["low"],
-        close=wide["close"],
-        volume=volume,
-        amount=amount,
-        g=g,
-        close_raw=close_raw,
-        preclose_raw=preclose_raw,
-        lim=lim,
+        open=arrays["open"],
+        high=arrays["high"],
+        low=arrays["low"],
+        close=arrays["close"],
+        volume=arrays["volume"],
+        amount=arrays["amount"],
+        g=arrays["g"],
+        close_raw=arrays["close_raw"],
+        preclose_raw=arrays["preclose_raw"],
+        lim=arrays["lim"],
         traded=traded,
-        is_st=is_st,
+        is_st=arrays["is_st"],
         listed_days=listed_days,
     )
 
@@ -1466,6 +1650,279 @@ def fetch_snapshot_em(today: int) -> pd.DataFrame:
         int(today),
     )
     return snap
+
+
+# ---------------------------------------------------------------------------
+# 每日快照：腾讯适配器、数据源链与 BaoStock 兜底（T07A / D§8、D§10）
+# ---------------------------------------------------------------------------
+
+_TX_URL: str = "https://qt.gtimg.cn/q="
+_HTTP_UA: str = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122 Safari/537.36"
+)
+
+
+def _quote_symbol(code: int) -> str:
+    """600000 → ``sh600000``；000681 → ``sz000681``（先补足 6 位再判断交易所）。"""
+    text = f"{int(code):06d}"
+    return ("sh" if text.startswith("6") else "sz") + text
+
+
+def _tx_stamp_ok(stamp: object, today: int) -> bool:
+    """腾讯时间戳 ``yyyymmddHHMMSS`` 是否为 ``today`` 日 15:00 之后。"""
+    text = str(stamp or "").strip()
+    return len(text) >= 12 and text[:8] == str(int(today)) and text[8:12] >= "1500"
+
+
+def _empty_snapshot() -> pd.DataFrame:
+    """空的快照表（标准列）。"""
+    return pd.DataFrame({col: pd.Series([], dtype="float64") for col in SNAPSHOT_COLUMNS})
+
+
+def snapshot_from_rows(rows: list[dict], today: int) -> pd.DataFrame:
+    """把标准行（元、股）组成快照表：只保留主板、剔除停牌、按 code 升序。"""
+    if not rows:
+        return _empty_snapshot()
+    frame = pd.DataFrame(rows)
+    frame["date"] = np.full(len(frame), int(today), dtype=np.int32)
+    frame["is_st"] = frame["name"].map(_is_st_name).astype(np.int8)
+    frame["code"] = pd.to_numeric(frame["code"], errors="coerce").fillna(0).astype(np.int64)
+    keep = np.fromiter((is_main_board(int(c)) for c in frame["code"]), dtype=bool, count=len(frame))
+    traded = (frame["volume"].to_numpy(np.float64) > 0) & (frame["close"].to_numpy(np.float64) > 0)
+    frame = frame.loc[keep & traded].copy()
+    frame["code"] = frame["code"].astype(np.int32)
+    frame = frame.loc[:, list(SNAPSHOT_COLUMNS)]
+    return frame.sort_values("code", kind="stable").reset_index(drop=True)
+
+
+def parse_tx_quotes(text: str, today: int) -> pd.DataFrame:
+    """腾讯行情原始响应 → 标准列（手 → 股、万元 → 元；剔除停牌与主板之外的代码）。
+
+    字段位置（已用真实响应与 BaoStock 的 D 日数据逐项核对）：
+    1 名称、2 代码、3 现价、4 昨收、5 今开、6 成交量（手）、30 时间（yyyymmddHHMMSS）、
+    33 最高、34 最低、37 成交额（万元）。有成交的股票时间戳不是 ``today`` 日 15:00 之后时
+    抛出 ``DataIntegrityError``（D§8）。
+    """
+    rows: list[dict] = []
+    stale = 0
+    for line in str(text or "").splitlines():
+        if "~" not in line or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        parts = value.strip().strip('";').split("~")
+        if len(parts) < 38:
+            continue
+        code_text = parts[2].strip() or key.strip().removeprefix("v_")[-6:]
+        if not code_text.isdigit():
+            continue
+        try:
+            close, preclose, open_ = float(parts[3]), float(parts[4]), float(parts[5])
+            volume_hands = float(parts[6])
+            high, low, amount_wan = float(parts[33]), float(parts[34]), float(parts[37])
+        except (TypeError, ValueError):
+            continue
+        if volume_hands <= 0 or close <= 0:
+            continue  # 停牌 / 无成交
+        if not _tx_stamp_ok(parts[30], today):
+            stale += 1
+            continue
+        rows.append(
+            {
+                "code": int(code_text), "name": parts[1].strip(), "open": open_, "high": high, "low": low,
+                "close": close, "preclose": preclose, "volume": volume_hands * 100.0, "amount": amount_wan * 10000.0,
+            }
+        )
+    if stale:
+        raise DataIntegrityError(f"腾讯行情有 {stale} 只股票的时间戳不是 {today} 日 15:00 之后")
+    return snapshot_from_rows(rows, int(today))
+
+
+def _http_get_checked(url: str, headers: dict | None = None) -> requests.Response:
+    """带超时与重试的 HTTP GET（§2.3：重试 config.RETRIES 次，退避 2s/4s/8s）。"""
+    retries = int(config.RETRIES)
+    last_error = ""
+    for attempt in range(retries + 1):
+        if attempt:
+            _sleep(float(2 ** attempt))
+        try:
+            response = requests.get(
+                url, headers={"User-Agent": _HTTP_UA, **(headers or {})}, timeout=config.HTTP_TIMEOUT
+            )
+        except Exception as exc:  # noqa: BLE001 - 任何异常都按请求失败重试
+            last_error = _short_error(exc)
+            logger.warning("HTTP 请求第 %d 次失败：%s", attempt + 1, last_error)
+            continue
+        if response.status_code != 200:
+            last_error = f"HTTP {response.status_code}"
+            logger.warning("HTTP 请求第 %d 次返回 %s", attempt + 1, last_error)
+            continue
+        return response
+    raise DataSourceError(f"HTTP 请求失败（{url.split('?')[0]}）：{last_error}")
+
+
+def fetch_snapshot_tx(today: int) -> pd.DataFrame:
+    """腾讯全市场快照适配器（D§8）：每批 ``config.TX_BATCH`` 只、间隔 ``config.TX_INTERVAL`` 秒。"""
+    started = time.perf_counter()
+    codes = _active_codes(_load_meta(), int(today), int(today))
+    if not codes:
+        raise DataSourceError("腾讯快照：没有可请求的主板代码（meta 为空）")
+    batch = max(int(config.TX_BATCH), 1)
+    frames: list[pd.DataFrame] = []
+    for i in range(0, len(codes), batch):
+        if i:
+            _sleep(float(config.TX_INTERVAL))
+        group = codes[i:i + batch]
+        response = _http_get_checked(_TX_URL + ",".join(_quote_symbol(c) for c in group))
+        response.encoding = "gbk"
+        frames.append(parse_tx_quotes(response.text, int(today)))
+    snap = pd.concat(frames, ignore_index=True) if frames else _empty_snapshot()
+    snap = snap.drop_duplicates("code", keep="last").sort_values("code", kind="stable").reset_index(drop=True)
+    if len(snap) == 0:
+        raise DataSourceError("腾讯快照没有可用的主板股票")
+    logger.info(
+        "腾讯快照已获取：主板有成交 %d 只，耗时 %.2f 秒（日期 %d）", len(snap), time.perf_counter() - started, int(today)
+    )
+    return snap
+
+
+def estimate_bs_minutes(n_codes: int) -> float:
+    """BaoStock 全市场拉取的估算耗时（分钟）：``n_codes × BS_SEC_PER_CODE / 60``（D§10）。"""
+    return float(int(n_codes)) * float(config.BS_SEC_PER_CODE) / 60.0
+
+
+def _bs_ready_codes(day: int, n: int) -> list[int]:
+    """就绪检查的抽样代码（随机种子 = 当天，可复现）。"""
+    pool = np.asarray(_active_codes(_load_meta(), int(day), int(day)), dtype=np.int64)
+    if pool.size == 0:
+        return []
+    rng = np.random.default_rng(int(day))
+    picked = rng.choice(pool, size=min(int(n), pool.size), replace=False)
+    return sorted(int(c) for c in picked)
+
+
+def _bs_ready_ratio(codes: list[int], day: int) -> float:
+    """抽样请求 ``day`` 的日线（不过滤停牌行），返回有返回数据的代码比例。"""
+    if not codes:
+        return 0.0
+    ready = 0
+    with bs_session():
+        for code in codes:
+            try:
+                raw = _fetch_raw_bars(int(code), int(day), int(day))
+            except DataSourceError:
+                continue
+            if len(raw) > 0:
+                ready += 1
+    return float(ready) / float(len(codes))
+
+
+def bs_wait_ready(day: int) -> bool:
+    """BaoStock 就绪检查（D§10）：抽 ``BS_READY_SAMPLE`` 只请求当天日线。
+
+    就绪比例 < ``BS_READY_MIN`` 时等 ``BS_READY_RETRY_MIN`` 分钟再查；到北京时间
+    ``BS_READY_DEADLINE`` 仍未就绪则返回 False，由调用方推送告警。
+    """
+    codes = _bs_ready_codes(int(day), int(config.BS_READY_SAMPLE))
+    if not codes:
+        logger.warning("BaoStock 就绪检查：没有可抽样的主板代码")
+        return False
+    started = time.perf_counter()
+    while True:
+        ratio = _bs_ready_ratio(codes, int(day))
+        if ratio >= float(config.BS_READY_MIN):
+            logger.info(
+                "BaoStock %d 数据已就绪：抽样 %d 只，就绪 %.0f%%，耗时 %.1f 秒",
+                day, len(codes), ratio * 100.0, time.perf_counter() - started,
+            )
+            return True
+        if _now_hhmm() >= str(config.BS_READY_DEADLINE):
+            logger.error(
+                "BaoStock %d 数据到 %s 仍未就绪（抽样就绪 %.0f%%），放弃",
+                day, config.BS_READY_DEADLINE, ratio * 100.0,
+            )
+            return False
+        logger.warning(
+            "BaoStock %d 数据未就绪（抽样就绪 %.0f%%），%d 分钟后再查",
+            day, ratio * 100.0, int(config.BS_READY_RETRY_MIN),
+        )
+        _sleep(float(int(config.BS_READY_RETRY_MIN)) * 60.0)
+
+
+def _notify_bs_estimate(minutes: float) -> None:
+    """估算耗时超过 ``BS_PUSH_MINUTES`` 时，拉取开始前推送预计完成时间（D§10）。"""
+    try:
+        import notifier as nt
+
+        nt.send_report("BaoStock 拉取开始", f"## BaoStock 全市场拉取\n\n预计约 {minutes:.0f} 分钟后完成（估算）。\n")
+    except Exception as exc:  # noqa: BLE001 - 推送失败不影响拉取
+        logger.warning("推送 BaoStock 预计完成时间失败：%s", _short_error(exc))
+
+
+def _bs_snapshot_rows(day: int, warnings: list[str]) -> pd.DataFrame:
+    """BaoStock 兜底（D§8）：先做就绪检查与耗时估算，再逐只拉取当天日线（D0 修复后的路径）。"""
+    if not bs_wait_ready(int(day)):
+        raise DataSourceError(f"BaoStock 的 {day} 数据到 {config.BS_READY_DEADLINE} 仍未就绪")
+    codes = _active_codes(_load_meta(), int(day), int(day))
+    minutes = estimate_bs_minutes(len(codes))
+    logger.info(
+        "BaoStock 全市场拉取：%d 只，预计约 %.1f 分钟（BS_SEC_PER_CODE=%.3f）",
+        len(codes), minutes, float(config.BS_SEC_PER_CODE),
+    )
+    if minutes > float(config.BS_PUSH_MINUTES):
+        _notify_bs_estimate(minutes)
+    return _today_rows(int(day), "bs", warnings)
+
+
+def fetch_snapshot(
+    today: int, warnings: list[str] | None = None, last: pd.DataFrame | None = None
+) -> tuple[pd.DataFrame, str]:
+    """按 ``config.SNAPSHOT_SOURCES`` 的顺序尝试获取全市场快照（D§8）。
+
+    某个源请求失败或没有通过 ``validate_snapshot`` 时记录原因并尝试下一个；全部失败时抛出
+    ``DataSourceError``。返回 ``(清洗后的快照, 实际使用的数据源名)``；校验警告追加到 ``warnings``。
+    """
+    notes: list[str] = [] if warnings is None else warnings
+    last_rows_df = last
+    reasons: list[str] = []
+    for name in config.SNAPSHOT_SOURCES:
+        local: list[str] = []
+        try:
+            if name == "bs":
+                frame = _bs_snapshot_rows(int(today), local)
+            else:
+                adapter = _SNAPSHOT_ADAPTERS.get(name)
+                if adapter is None:
+                    raise DataSourceError(f"没有 {name} 的快照适配器")
+                frame = adapter(int(today))
+                if last_rows_df is None:
+                    last_rows_df = last_rows(before=int(today))
+                local.extend(validate_snapshot(frame, last_rows_df))
+        except Exception as exc:  # noqa: BLE001 - 任何失败都换下一个源
+            reasons.append(f"{name}：{_short_error(exc)}")
+            logger.warning("快照数据源 %s 不可用，尝试下一个：%s", name, _short_error(exc))
+            continue
+        notes.extend(local)
+        if name != "bs":
+            notes.append(f"数据源：{name}")
+        logger.info("快照数据源链：使用 %s（%d 只）", name, len(frame))
+        return frame, name
+    raise DataSourceError("所有快照数据源都失败：" + "；".join(reasons))
+
+
+_SNAPSHOT_ADAPTERS: dict = {}
+
+
+def _snapshot_source_em(today: int) -> pd.DataFrame:
+    """数据源链的 ``em`` 项：调用模块级 ``fetch_snapshot_em``（便于测试替换）。"""
+    return fetch_snapshot_em(int(today))
+
+
+def _snapshot_source_tx(today: int) -> pd.DataFrame:
+    """数据源链的 ``tx`` 项：调用模块级 ``fetch_snapshot_tx``（便于测试替换）。"""
+    return fetch_snapshot_tx(int(today))
+
+
+_SNAPSHOT_ADAPTERS.update({"em": _snapshot_source_em, "tx": _snapshot_source_tx})
 
 
 
@@ -1887,10 +2344,12 @@ def _bs_bars_frame(raw: pd.DataFrame | None, code: int) -> pd.DataFrame:
     if missing_cols:
         raise DataIntegrityError(f"BaoStock 日线缺少列：{missing_cols}")
     days = np.array([_parse_int_date(v) for v in raw["date"].tolist()], dtype=np.int64)
-    status = _numeric_column(raw, "tradestatus", days.size)
     is_st = _numeric_column(raw, "isST", days.size)
     values = {name: pd.to_numeric(raw[name], errors="coerce").to_numpy(dtype=np.float64) for name in numeric_names}
-    traded = (status == 1) & (days > 0) & np.isfinite(values["volume"]) & (values["volume"] > 0)
+    # 以"当天有成交"为准（volume > 0）：个别股票被 BaoStock 标成 tradestatus=0 但当天实际有成交
+    # （如 600647 的 2024-06-13：tradestatus=0、volume=2,621,826、close=1.79），只按 tradestatus 过滤会漏掉
+    # 真实交易日，使下一行的复权比例 r = 前收 / preclose 失真（T04-3）；真正的停牌日 volume 为空或 0。
+    traded = (days > 0) & np.isfinite(values["volume"]) & (values["volume"] > 0)
     finite = np.logical_and.reduce([np.isfinite(arr) for arr in values.values()])
     dropped = traded & ~finite
     if dropped.any():
@@ -2709,23 +3168,59 @@ def _active_codes(meta: pd.DataFrame | None, start: int, end: int) -> list[int]:
 
 
 def _today_rows(today: int, source: str, warnings: list[str]) -> pd.DataFrame:
-    """§3.5 第 2 步：获取今天的数据。``em`` = 东财快照；``bs`` = BaoStock 逐只补跑。"""
-    if source == "em":
-        return fetch_snapshot_em(today)
+    """§3.5 第 2 步：获取今天的数据。``em`` / ``tx`` = 网页快照适配器；``bs`` = BaoStock 逐只补跑。"""
+    adapter = _SNAPSHOT_ADAPTERS.get(source)
+    if adapter is not None:
+        return adapter(int(today))
     if source != "bs":
-        raise ValueError(f"未知数据源：{source!r}（只支持 em / bs）")
+        raise ValueError(f"未知数据源：{source!r}（只支持 em / tx / bs）")
     codes = _active_codes(_load_meta(), today, today)
     with bs_session():
         frame = fetch_bars_baostock(codes, int(today), int(today))
     if len(frame) == 0:
         raise DataIntegrityError(f"BaoStock 补跑没有返回 {today} 的任何数据")
+    _check_snapshot_rows(frame, int(today), warnings)  # §3.5 2a：与快照路径相同的股票数检查
     warnings.append("数据源：BaoStock 补跑")
     logger.info("BaoStock 补跑完成（%d）：%d 只", today, len(frame))
     return frame
 
 
+def _gap_days(cal: Calendar, max_date: int, prev: int) -> list[int]:
+    """库中缺失的交易日：``(max_date, prev]`` 内的交易日（升序）。"""
+    return [int(d) for d in np.asarray(cal.dates) if int(max_date) < int(d) <= int(prev)]
+
+
+def _check_gap_rows(table: pa.Table, days: list[int], warnings: list[str]) -> None:
+    """全市场缺口回补的完整性检查（§3.5 第 3 步）：每个缺失交易日都有数据且股票数够。
+
+    股票数与 ``validate_snapshot`` 的口径相同：≥ 0.9 × 最近 5 日平均成交股票数；没有历史数据时只警告。
+    不满足抛出 ``DataIntegrityError``：今天的数据也不写入，state 不更新。
+    """
+    if not days or table.num_rows == 0:
+        raise DataIntegrityError(f"全市场缺口回补没有返回数据（缺失交易日 {days}）")
+    dates = table.column("date").to_numpy(zero_copy_only=False)
+    present, counts = np.unique(dates, return_counts=True)
+    per_day = {int(d): int(c) for d, c in zip(present, counts)}
+    missing = [d for d in days if per_day.get(d, 0) == 0]
+    if missing:
+        raise DataIntegrityError(f"全市场缺口回补缺少交易日：{missing}（应覆盖 {days}）")
+    avg = _recent_avg_stock_count(int(days[0]))
+    if avg is None:
+        warnings.append("没有历史成交记录，跳过回补股票数检查")
+        return
+    short = [(d, per_day.get(d, 0)) for d in days if per_day.get(d, 0) < _SNAPSHOT_MIN_ROW_RATIO * avg]
+    if short:
+        raise DataIntegrityError(
+            f"全市场缺口回补股票数不足：{short[:5]} 只 < {_SNAPSHOT_MIN_ROW_RATIO:.0%} × 最近 5 日平均 {avg:.0f} 只"
+        )
+
+
 def _market_gap_rows(last: pd.DataFrame, prev: int, meta, cal: Calendar, warnings: list[str]) -> pa.Table:
-    """§3.5 第 3 步：库中最大日期 < 上一交易日 → 用 BaoStock 回补 ``[最大日期+1, 上一交易日]``。"""
+    """§3.5 第 3 步：库中最大日期 < 上一交易日 → 用 BaoStock 回补 ``[最大日期+1, 上一交易日]``。
+
+    回补结果必须覆盖每个缺失的交易日且股票数达标（``_check_gap_rows``），否则抛出
+    ``DataIntegrityError``，不写库、不更新 state。
+    """
     max_date = int(last["date"].max()) if len(last) else 0
     if max_date == 0 or max_date >= int(prev):
         return _empty_daily()
@@ -2733,13 +3228,14 @@ def _market_gap_rows(last: pd.DataFrame, prev: int, meta, cal: Calendar, warning
         start = cal.next_open(max_date)
     except DataSourceError:
         start = _shift_days(max_date, 1)
+    days = _gap_days(cal, max_date, int(prev))
     codes = _active_codes(meta, start, prev)
     with bs_session():
         frame = fetch_bars_baostock(codes, start, int(prev))
     if len(frame) == 0:
-        warnings.append(f"全市场缺口 {start}–{prev} 未回补到数据")
-        return _empty_daily()
+        raise DataIntegrityError(f"全市场缺口 {start}–{prev} 回补没有返回任何数据（缺失交易日 {days}）")
     table = normalize_bars(frame)
+    _check_gap_rows(table, days, warnings)
     message = f"全市场缺口回补 {start}–{prev}：{table.num_rows} 行、{frame['code'].nunique()} 只"
     warnings.append(message)
     logger.warning(message)
@@ -2992,12 +3488,13 @@ def _retention_start(cal: Calendar, today: int) -> int | None:
         return None
 
 
-def daily_update(today: int, source: str = "em", force: bool = False) -> UpdateReport:
-    """每日增量更新（§3.5；T07）。
+def daily_update(today: int, source: str = "auto", force: bool = False) -> UpdateReport:
+    """每日增量更新（§3.5；T07；T07A 增加 ``source="auto"``）。
 
     - ``last_update_date == today`` 且没有 ``force`` → 幂等返回（不重复写入）；
-    - ``source="em"`` 用东财快照并做完整校验（失败抛 ``DataIntegrityError``，不写库）；
-      ``source="bs"`` 用 BaoStock 逐只补跑（18:15 catchup 用）；
+    - ``source="auto"`` 按 ``config.SNAPSHOT_SOURCES`` 的数据源链取快照（定时任务用）；
+      ``source="em"`` / ``"tx"`` / ``"sina"`` 指定单个网页源并做完整校验（失败抛
+      ``DataIntegrityError``，不写库）；``source="bs"`` 用 BaoStock 逐只补跑；
     - 全市场缺口 ``[最大日期+1, 上一交易日]`` 与单只缺口（复牌/漏数据）用 BaoStock 回补；
     - 除权检测 → ``ex_events``；比例越界进 ``pending_verify``，随后用 BaoStock 重拉校正（≤50 只）；
     - 写入后删除 ``date < 倒数第 RETENTION_BARS 个交易日`` 的数据（删除前更新 g_base）。
@@ -3010,10 +3507,14 @@ def daily_update(today: int, source: str = "em", force: bool = False) -> UpdateR
     meta = _load_meta()
     prev = cal.prev_open(today)
     warnings: list[str] = []
-    raw_rows = _today_rows(today, source, warnings)
     last = last_rows(before=today)
-    if source == "em":
-        warnings.extend(validate_snapshot(raw_rows, last))
+    if source == "auto":
+        raw_rows, actual = fetch_snapshot(today, warnings, last)
+    else:
+        raw_rows = _today_rows(today, source, warnings)
+        actual = source
+        if source in ("em", "tx", "sina"):
+            warnings.extend(validate_snapshot(raw_rows, last))
     new_today = normalize_bars(raw_rows.drop(columns=["name"], errors="ignore"))
     gap = _market_gap_rows(last, prev, meta, cal, warnings)
     refill = _single_gap_rows(last, raw_rows, prev, warnings)
@@ -3025,12 +3526,12 @@ def daily_update(today: int, source: str = "em", force: bool = False) -> UpdateR
     if min_keep is not None:
         _prune_daily(min_keep)
     state["last_update_date"] = today
-    state["last_source"] = source
+    state["last_source"] = actual
     state["pending_verify"] = still_pending
     save_state(state)
     report = UpdateReport(
         date=today,
-        source=source,
+        source=actual,
         rows_added=int(new_today.num_rows),
         n_stocks=int(raw_rows["code"].nunique()),
         ex_events=events,
@@ -3040,7 +3541,7 @@ def daily_update(today: int, source: str = "em", force: bool = False) -> UpdateR
     )
     logger.info(
         "每日更新完成（%d，数据源 %s）：写入 %d 行键、今日 %d 只，除权 %d 只、复牌回补 %d 只、缺口回补 %d 只、待校验 %d 只",
-        today, source, written, report.n_stocks, len(events), len(report.resumed), len(report.repaired), len(still_pending),
+        today, actual, written, report.n_stocks, len(events), len(report.resumed), len(report.repaired), len(still_pending),
     )
     return report
 
@@ -3216,6 +3717,21 @@ def _is_first_saturday(day: int) -> bool:
     return current.weekday() == 5 and current.day <= 7
 
 
+def reconcile_group(day: int) -> tuple[int, int]:
+    """当天对账的分组 ``(组号, 组数)``（D§10）：``RECONCILE_GROUPS=1`` 时全量，5 时按 ``day % 5`` 轮转。"""
+    groups = int(config.RECONCILE_GROUPS)
+    if groups <= 1:
+        return 0, 1
+    return int(day) % groups, groups
+
+
+def group_codes(codes: list[int], group: int, groups: int) -> list[int]:
+    """按 ``code % groups`` 分组：各组互不重叠，合起来覆盖全部代码（D§10）。"""
+    if int(groups) <= 1:
+        return [int(c) for c in codes]
+    return [int(c) for c in codes if int(c) % int(groups) == int(group)]
+
+
 def reconcile(days: int = 10) -> dict:
     """§3.6 周六全量对账：全部股票用 BaoStock 拉最近 ``days`` 个交易日，与库中数据比较。
 
@@ -3229,7 +3745,8 @@ def reconcile(days: int = 10) -> dict:
     meta = _load_meta()
     end = today if cal.is_open(today) else cal.prev_open(today)
     start = cal.nth_back(end, int(days) - 1)
-    codes = _active_codes(meta, start, end)
+    group, groups = reconcile_group(today)
+    codes = group_codes(_active_codes(meta, start, end), group, groups)
     frame = _fetch_day_bars(codes, start, end)
     if len(frame) == 0:
         raise DataSourceError(f"对账窗口 {start}–{end} 没有从 BaoStock 取到数据")
@@ -3254,13 +3771,15 @@ def reconcile(days: int = 10) -> dict:
     daily_path = config.PATHS.daily_file
     size_mb = daily_path.stat().st_size / (1024.0 * 1024.0) if daily_path.exists() else 0.0
     logger.info(
-        "全量对账（%d，窗口 %d–%d）：%d 只 / %d 行，修正 %d 行、补齐 %d 行、库中多出 %d 行%s",
-        today, start, end, len(codes), len(merged), fixed, filled, ours_only,
+        "全量对账（%d，窗口 %d–%d，第 %d/%d 组）：%d 只 / %d 行，修正 %d 行、补齐 %d 行、库中多出 %d 行%s",
+        today, start, end, group + 1, groups, len(codes), len(merged), fixed, filled, ours_only,
         f"，跨源核对 ok={cross['ok']}" if cross else "",
     )
     return {
         "date": today,
         "window": [int(start), int(end)],
+        "group": int(group),
+        "groups": int(groups),
         "codes": len(codes),
         "rows": int(len(merged)),
         "fixed": fixed,
@@ -3336,22 +3855,11 @@ def _note_plan(plan, note: str):
     return replace(plan, notes=list(getattr(plan, "notes", None) or []) + [note])
 
 
-def annotate_next_day_ex(res, next_day: int):
-    """§4.6 次日除权检查：对候选股查询 ``query_dividend_data``，命中则换算条件单参数。
-
-    - 只对完整卡片的候选股（前 ``TOP_N`` 只）查询；查询失败时不做调整并标注「未能确认」，主流程不中断；
-    - 命中 ``dividOperateDate == next_day`` 时用 ``vcp_engine.apply_ex_adjust`` 换算触发价 / 限价 / 止损，
-      并重新计算涨停价与参考股数；``next_date`` 统一写成 ``next_day``。
-    """
+def _ex_adjust_candidates(candidates, date: int, next_day: int, years, regime_mult: float):
+    """对一组候选股做次日除权换算（§4.6）；返回换算后的列表。"""
     import vcp_engine as ve
 
-    next_day = int(next_day)
-    candidates = list(getattr(res, "candidates", []) or [])
-    if not candidates:
-        return replace(res, next_date=next_day)
-    years = [next_day // 10000, next_day // 10000 - _EX_YEARS_BACK]
     top_n = int(config.RISK.TOP_N)
-    regime_mult = float(getattr(getattr(res, "regime", None), "mult", 1.0) or 1.0)
     updated = []
     unknown = False
     for idx, cand in enumerate(candidates):
@@ -3371,22 +3879,55 @@ def annotate_next_day_ex(res, next_day: int):
         if event is None or (event[0] <= 0.0 and event[1] <= 0.0):
             updated.append(cand)
             continue
-        close_cents = _close_cents_on(int(cand.code), int(res.date))
+        close_cents = _close_cents_on(int(cand.code), int(date))
         if close_cents is None:
             updated.append(replace(cand, plan=_note_plan(cand.plan, ve.EX_NOTE_UNKNOWN)))
             continue
         try:
             plan = ve.apply_ex_adjust(
                 cand.plan, close_cents, event[0], event[1], config.RISK, config.BACKTEST,
-                int(res.date), float(config.CAPITAL), regime_mult,
+                int(date), float(config.CAPITAL), regime_mult,
             )
         except ValueError as exc:
             logger.warning("%06d 的除权换算失败：%s", int(cand.code), _short_error(exc))
             plan = _note_plan(cand.plan, ve.EX_NOTE_UNKNOWN)
         updated.append(replace(cand, plan=plan))
+    return updated
+
+
+def annotate_next_day_ex(res, next_day: int):
+    """§4.6 次日除权检查：对候选股查询 ``query_dividend_data``，命中则换算条件单参数。
+
+    - 只对完整卡片的候选股（前 ``TOP_N`` 只）查询；查询失败时不做调整并标注「未能确认」，主流程不中断；
+    - 命中 ``dividOperateDate == next_day`` 时用 ``vcp_engine.apply_ex_adjust`` 换算触发价 / 限价 / 止损，
+      并重新计算涨停价与参考股数；``next_date`` 统一写成 ``next_day``；
+    - 多策略时每个分节按自己的闸门系数分别换算（STRATEGIES §2.6）。
+    """
+    next_day = int(next_day)
+    candidates = list(getattr(res, "candidates", []) or [])
+    sections = list(getattr(res, "sections", []) or [])
+    if not candidates and not sections:
+        return replace(res, next_date=next_day)
+    years = [next_day // 10000, next_day // 10000 - _EX_YEARS_BACK]
+    top_n = int(config.RISK.TOP_N)
+    compact_n = int(config.RISK.COMPACT_N)
+    regime_mult = float(getattr(getattr(res, "regime", None), "mult", 1.0) or 1.0)
+    date = int(res.date)
+    if sections:
+        new_sections = []
+        for sec in sections:
+            sec_mult = float(getattr(getattr(sec, "regime", None), "mult", regime_mult) or regime_mult)
+            updated_sec = _ex_adjust_candidates(list(getattr(sec, "candidates", None) or []), date, next_day, years, sec_mult)
+            compact_sec = [
+                (c.code, c.name, c.plan.trigger, c.plan.stop) for c in updated_sec[top_n : top_n + compact_n]
+            ]
+            new_sections.append(replace(sec, candidates=updated_sec, compact_list=compact_sec))
+        merged = [c for sec in new_sections for c in sec.candidates]
+        return replace(res, next_date=next_day, candidates=merged, compact_list=[], sections=new_sections)
+    updated = _ex_adjust_candidates(candidates, date, next_day, years, regime_mult)
     compact = [
         (c.code, c.name, c.plan.trigger, c.plan.stop)
-        for c in updated[top_n : top_n + int(config.RISK.COMPACT_N)]
+        for c in updated[top_n : top_n + compact_n]
     ]
     return replace(res, next_date=next_day, candidates=updated, compact_list=compact)
 

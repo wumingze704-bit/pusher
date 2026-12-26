@@ -42,6 +42,22 @@ ALERT_TAIL_LINES = 15
 TOKEN_MASK_SUFFIX = "***"
 
 _CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩"
+SECTION_MAX_CANDIDATES = 5  # §2.6：每个策略一节，每节最多 5 只
+TOTAL_MAX_CANDIDATES = 15  # §2.6：全部合计最多 15 只
+OBSERVE_NOTE = "观察，不建议用真钱"  # §6.2：🟡 观察状态的标注（不给参考股数）
+_ENTRY_TEXT = {
+    "break_above": "条件：股价 ≥ **{trigger:.2f}** 时，以 **{limit:.2f}** 限价买入",
+    "dip_below": "条件：股价 ≤ **{trigger:.2f}** 时，以 **{limit:.2f}** 限价买入",
+}
+_SECTION_FUNNEL_KEYS: tuple[tuple[str, str], ...] = (
+    ("eligible", "合格"),
+    ("trend", "趋势"),
+    ("pool", "股票池"),
+    ("prefilter", "预筛"),
+    ("signal", "形态"),
+    ("vcp", "VCP"),
+    ("order", "条件单"),
+)
 _FUNNEL_KEYS: tuple[tuple[str, str], ...] = (
     ("eligible", "合格"),
     ("trend", "趋势"),
@@ -366,22 +382,47 @@ def _size_lines(plan, level: str) -> list[str]:
     return [f"- 参考 {shares:,} 股" + tail]
 
 
-def _plan_lines(plan, level: str) -> list[str]:
-    """条件单卡片段落：条件、止损、参考股数与费用、1 手信息。"""
+def _exit_lines(plan) -> list[str]:
+    """止盈与时间止损的条件单写法（§2.6；没有时返回空列表）。"""
+    lines: list[str] = []
+    exit_spec = getattr(plan, "exit", None)
+    take_profit = _as_float(getattr(plan, "take_profit", None))
+    tp_pct = _as_float(getattr(exit_spec, "take_profit_pct", None)) if exit_spec is not None else None
+    if take_profit is not None and take_profit > 0.0:
+        lines.append(f"- 止盈：股价 ≥ **{take_profit:.2f}** 时限价卖出")
+    elif tp_pct is not None and tp_pct > 0.0:
+        lines.append(f"- 止盈：入场价 × (1 + {tp_pct * 100:.0f}%)（成交后设置止盈条件单）")
+    time_stop = getattr(exit_spec, "time_stop_days", None) if exit_spec is not None else None
+    if time_stop:
+        extra = "（到期当天收盘涨停则顺延 1 天）" if bool(getattr(exit_spec, "hold_while_limit_up", False)) else ""
+        lines.append(f"- 最多持有 {int(time_stop)} 个交易日，第 {int(time_stop) + 1} 天开盘卖出{extra}")
+    return lines
+
+
+def _plan_lines(plan, level: str, observe: bool = False) -> list[str]:
+    """条件单卡片段落：条件、止损、止盈 / 时间止损、参考股数与费用、1 手信息。
+
+    ``observe=True``（🟡 观察状态）时不给参考股数（§6.2）。
+    """
     if plan is None:
         return []
     trigger = _as_float(getattr(plan, "trigger", None))
     buy_limit = _as_float(getattr(plan, "buy_limit", None))
     stop = _as_float(getattr(plan, "stop", None))
     lines: list[str] = []
+    entry_type = str(getattr(plan, "entry_type", "break_above") or "break_above")
     if trigger is not None and buy_limit is not None:
-        lines.append(f"- 条件：股价 ≥ **{trigger:.2f}** 时，以 **{buy_limit:.2f}** 限价买入")
+        template = _ENTRY_TEXT.get(entry_type, _ENTRY_TEXT["break_above"])
+        lines.append("- " + template.format(trigger=trigger, limit=buy_limit))
     if stop is not None:
         stop_pct = _as_float(getattr(plan, "stop_pct", None))
         pct_text = f"（-{stop_pct * 100:.1f}%）" if stop_pct is not None else ""
         limit_up = _as_float(getattr(plan, "limit_up_next", None))
         up_text = f" · 次日涨停 {limit_up:.2f}" if limit_up is not None else ""
         lines.append(f"- 止损 **{stop:.2f}**{pct_text}{up_text}")
+    lines += _exit_lines(plan)
+    if observe:
+        return lines
     lines += _size_lines(plan, level)
     one_lot_cost = _as_float(getattr(plan, "one_lot_cost", None))
     one_lot_risk = _as_float(getattr(plan, "one_lot_risk", None))
@@ -435,8 +476,16 @@ def _metric_lines(metrics) -> list[str]:
     return lines
 
 
-def _candidate_lines(idx: int, cand, level: str) -> list[str]:
-    """完整候选卡片（§5 模板）。"""
+def _generic_metric_lines(metrics) -> list[str]:
+    """非 VCP 策略的展示指标（策略给出的「名称 → 文本」字典，§2.2 的 Setup.metrics）。"""
+    if not isinstance(metrics, dict) or not metrics:
+        return []
+    parts = [f"{str(key)} {value}" for key, value in metrics.items()]
+    return [f"- {' · '.join(parts)}"] if parts else []
+
+
+def _candidate_lines(idx: int, cand, level: str, observe: bool = False) -> list[str]:
+    """完整候选卡片（§5 模板；非 VCP 策略用 ``Setup.metrics`` 的文本指标，§2.6）。"""
     code = int(getattr(cand, "code", 0) or 0)
     name = str(getattr(cand, "name", "") or "").strip()
     marker = _CIRCLED[idx] if idx < len(_CIRCLED) else f"({idx + 1})"
@@ -451,9 +500,13 @@ def _candidate_lines(idx: int, cand, level: str) -> list[str]:
         parts.append("优先")
     plan = getattr(cand, "plan", None)
     lines = [f"### {marker} " + " · ".join(parts), ""]
-    lines += _plan_lines(plan, level)
-    lines += _pattern_lines(getattr(cand, "pattern", None))
-    lines += _metric_lines(getattr(cand, "metrics", None))
+    lines += _plan_lines(plan, level, observe)
+    pattern = getattr(cand, "pattern", None)
+    lines += _pattern_lines(pattern)
+    metrics = getattr(cand, "metrics", None)
+    lines += _metric_lines(metrics)
+    if pattern is None or not hasattr(pattern, "depths"):
+        lines += _generic_metric_lines(metrics)
     for note in getattr(plan, "notes", None) or []:
         lines.append(f"- {str(note)}")
     return lines
@@ -524,8 +577,68 @@ def _assemble(prefix: list[str], compact_block: list[str], tail: list[str]) -> s
     return _truncate_content(_join([]))
 
 
+def _section_funnel_text(funnel) -> str:
+    """分节漏斗（§2.6）：按已有的漏斗键依次显示，逐级不增。"""
+    if not isinstance(funnel, dict):
+        return "漏斗：-"
+    parts = [f"{label} {int(funnel.get(key, 0) or 0):,}" for key, label in _SECTION_FUNNEL_KEYS if key in funnel]
+    return "漏斗：" + (" → ".join(parts) if parts else "-")
+
+
+def _format_daily_sections(rep, res, sections) -> tuple[str, str]:
+    """多策略 / 观察状态的分节推送（§2.6）：每节最多 5 只，全部合计最多 15 只。"""
+    date = int(getattr(res, "date", 0) or getattr(rep, "date", 0) or 0)
+    next_date = int(getattr(res, "next_date", 0) or 0)
+    regime = getattr(res, "regime", None)
+    level = _level_of(regime)
+    header = _fmt_header(rep, res, level)
+    prefix_tag = {"正常": "", "减半": "⚠ 减半 ", "暂停": "⛔ 暂停开仓 "}[level]
+    next_text = f"（适用于 {_fmt_mmdd(next_date)}）" if next_date else ""
+    lines: list[str] = [f"## {prefix_tag}策略收盘扫描 {_fmt_day(date)}{next_text}", "", *header, ""]
+    total = 0
+    for sec in sections:
+        sec_regime = getattr(sec, "regime", None)
+        sec_level = _level_of(sec_regime)
+        status = str(getattr(sec, "status", "") or "")
+        observe = status == "观察"
+        versions = int(getattr(sec, "versions_tested", 0) or 0)
+        tags = [tag for tag in (status, f"闸门 {sec_level}") if tag]
+        if versions > 0:
+            tags.append(f"已测试版本 {versions}")
+        lines.append(f"### {getattr(sec, 'label', '')}（{getattr(sec, 'name', '')}）· " + " · ".join(tags))
+        reasons = [str(item) for item in (getattr(sec_regime, "reasons", None) or [])]
+        if reasons:
+            lines.append("- 生效规则：" + "；".join(reasons))
+        lines.append("- " + _section_funnel_text(getattr(sec, "funnel", None)))
+        if observe:
+            lines.append(f"- {OBSERVE_NOTE}（不给参考股数）")
+        candidates = list(getattr(sec, "candidates", None) or [])
+        if not candidates:
+            lines.append("- 本节没有候选股")
+        else:
+            room = max(TOTAL_MAX_CANDIDATES - total, 0)
+            shown = candidates[: min(SECTION_MAX_CANDIDATES, room)]
+            for idx, cand in enumerate(shown):
+                lines += _candidate_lines(idx, cand, sec_level, observe)
+                lines.append("")
+            total += len(shown)
+        lines.append("")
+    summary = _short_summary(f"策略 {_fmt_hhmmss(date)} 候选{total}只")
+    return summary, _assemble(lines, [], [_DISCIPLINE])
+
+
 def format_daily(rep, res) -> tuple[str, str]:
-    """生成每日报告（§5 模板）：返回 (summary, markdown)。"""
+    """生成每日报告（§5 模板）：返回 (summary, markdown)。
+
+    只启用 VCP 且不是「观察」状态时沿用原有版式（与既有 golden 文件逐字一致）；
+    多策略或出现「观察」状态时按策略分节（STRATEGIES §2.6）。
+    """
+    sections = list(getattr(res, "sections", None) or [])
+    legacy = not sections or (
+        len(sections) == 1 and str(sections[0].name) == "vcp" and str(getattr(sections[0], "status", "")) != "观察"
+    )
+    if not legacy:
+        return _format_daily_sections(rep, res, sections)
     date = int(getattr(res, "date", 0) or getattr(rep, "date", 0) or 0)
     next_date = int(getattr(res, "next_date", 0) or 0)
     regime = getattr(res, "regime", None)
@@ -570,6 +683,35 @@ def send_correction(rep, res, reason: str) -> bool:
     """发送更正推送（每日抽检发现数据不一致时）。"""
     summary, md = format_correction(rep, res, reason)
     return send_markdown(summary, md)
+
+
+def format_strategy_health(rows, date: int = 0) -> str:
+    """每周「策略体检」（§6.4）：每个策略在验证日期之后与最近 60 个交易日的影子交易统计。"""
+    lines = [f"## 策略体检 {_fmt_day(date)}" if date else "## 策略体检", ""]
+    if not rows:
+        lines.append("- 没有已注册策略")
+        return "\n".join(lines)
+    lines += [
+        "| 策略 | 状态 | 前向笔数 | 前向期望 R | 前向最大连亏 | 近 60 日笔数 | 近 60 日期望 R | 提示 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for row in rows:
+        status = str(row.get("status") or "-")
+        icon = {"通过": "✅", "观察": "🟡", "未通过": "❌"}.get(status, "")
+        lines.append(
+            f"| {row.get('label', '')}（{row.get('name', '')}） | {icon} {status} | {int(row.get('forward_n', 0) or 0)} | "
+            f"{_as_float_text(row.get('forward_expectancy_r'))} | {int(row.get('forward_max_consec_losses', 0) or 0)} | "
+            f"{int(row.get('recent60_n', 0) or 0)} | {_as_float_text(row.get('recent60_expectancy_r'))} | "
+            f"{row.get('warning', '') or '-'} |"
+        )
+    lines += ["", "> 前向 = 验证日期之后的影子交易（没有被调参污染）；即使验证通过，也建议先只看推送、不用真钱 1–2 个月。"]
+    return "\n".join(lines)
+
+
+def _as_float_text(value) -> str:
+    """数值显示（NaN / None 显示 '-'）。"""
+    number = _as_float(value)
+    return "-" if number is None else f"{number:+.2f}"
 
 
 def send_report(title: str, md: str) -> bool:

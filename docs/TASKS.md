@@ -1,5 +1,7 @@
 # TASKS —— 分步实现清单
 
+> 系统测试：2026-12-25，通过 79 项，未通过 3 项，跳过 2 项，见 `reports/test/TEST_REPORT.md`（第二轮修复后；未通过：T07-1 / T18-3 待下一个交易日的定时运行与周六对账、T14-1 稳健性检验内存 521–532MB > 480MB）
+
 > 配合 `DESIGN_SPEC.md` 使用。每个任务在一个新的 AI 对话窗口中完成：把 **DESIGN_SPEC.md 全文 + 本文件中对应的任务段落 + 依赖任务已生成的代码文件** 一起交给 AI。
 > 每个任务通过验收后再进入下一个任务。
 
@@ -19,7 +21,7 @@
 ```
 T01 ─┬─► T02 ──────────────┐
      ├─► T03 ─┬─► T04 ─────┼─► T05 ─┐
-     │        └─► T06 ─────┴────────┴─► T07 ─► T08 ───────────────────────┐
+     │        └─► T06 ─────┴────────┴─► T07 ─► T07A ─► T08 ───────────────┐
      ├─► T09 ─► T10 ─► T11 ─► T12 ─► T13 ─► T14 ──────────────────────────┤
      └─► T15 ─────────────────────────────────────────────────────────────┤
                                       T16（需 T07、T11）─────────────────┤
@@ -27,7 +29,7 @@ T01 ─┬─► T02 ──────────────┐
                                                      T17（main.py）─► T18（部署）─► T19（可选）
 ```
 
-T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 `limit_up_cents / limit_down_cents`：如果 T09 尚未完成，先在 T04 中按 §8 的签名把这两个函数写进 `vcp_engine.py`。
+T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 `limit_up_cents / limit_down_cents`：如果 T09 尚未完成，先在 T04 中按 §8 的签名把这两个函数写进 `vcp_engine.py`。T07A（数据源实测与优化，见 `docs/TEST-PLAN.md` 附录 D）完成之前，不开始 T08、T17 和 T18；T12–T14、T16 不受影响。（T07A 已于 2026-12-25 完成。）
 
 ---
 
@@ -131,7 +133,7 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 - **验收**：
   - [x] 在任一交易日盘后录制一份真实快照，保存为 `tests/fixtures/snapshot_em.parquet`；基于它测试列映射、单位转换、主板筛选和停牌剔除（`test_normalize_snapshot_fixture_columns_units_and_filters`：5,583 行 → 主板有成交 3,184 只；**数据来源说明见交付说明 D-T06-1**：本机 IP 被东财 push2 限流，用同时段新浪快照按东财列布局重建）
   - [x] 注入"与上一日完全相同"的数据 → 抛出旧数据错误；行数只有 50% → 抛错；1 只股票 low > high → 该行被剔除并产生警告（`test_validate_snapshot_rejects_stale_data`、`test_validate_snapshot_rejects_insufficient_rows`、`test_validate_snapshot_drops_bad_row_with_warning`；另有剔除 > 1% 报错、ST/新股不检查涨跌幅）
-  - [ ] live：在东京服务器上实际调用成功，记录耗时和返回行数（`test_live_fetch_snapshot_em` 已写好，默认跳过；2026-12-25 在东京服务器实测同样被东财 push2 限流：`Push2RateLimitError` 连续 4 次，见 `reports/SERVER.md` §6 —— 需按 T07A 改用数据源链）
+  - [ ] live：在东京服务器上实际调用成功，记录耗时和返回行数（`test_live_fetch_snapshot_em` 已写好，默认跳过；2026-12-25 在东京服务器实测同样被东财 push2 限流：`Push2RateLimitError` 连续 4 次，见 `reports/SERVER.md` §6 —— **已由 T07A 的数据源链解决**：`fetch_snapshot(today)` 实测走腾讯源（3,185 只、23.98 秒），东财本身仍被限流；结论见 `reports/probe/DECISION.md`）
 
 ## T07 每日增量更新
 
@@ -148,10 +150,30 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
   - [x] 超过 1,250 天的数据被删除，删除后剩余行的 G 不变（`test_daily_update_prunes_old_rows_and_keeps_g_bitwise`）
   - [x] live：对全量真实库执行一次每日更新，`ru_maxrss` ≤ 400MB（真实全量库 + 合成快照：396 万行、RSS 138.2MB；东财接口本机 IP 被限流，`source="em"` 的 live 待 T18）
 
+## T07A 数据源实测与优化
+
+- **状态**：✅ 已完成（2026-12-25）· 结论见 `reports/probe/DECISION.md`、汇总见 `reports/probe/SUMMARY.md`、交付说明见 `reports/test/TEST_REPORT.md`（T07A 一节）
+- **依赖**：T07
+- **输入**：`docs/TEST-PLAN.md` 附录 D（DATA_PLAN 全文）
+- **说明**：开发期间被东财限流的是开发主机的 IP，东京服务器实测同样被东财 `push2` 限流；BaoStock 冷启动约每只 5 秒。本任务修复 T07 的两个问题，在东京服务器上做一次实测，按决策规则确定每日快照的数据源链和 BaoStock 的调度参数，并实施。
+- **执行方式**：全部由 AI 在一个会话内完成，不需要项目所有者确认。权限和禁止事项见附录 D §2；需要有交易日 17:30 之后、下一个交易日 9:15 之前，或周末、节假日的时段（本次在 2026-12-25 21:00–22:20 JST 执行）。
+- **分步**：
+  - [x] 启动检查（附录 D §0）
+  - [x] D0 修复 T07 的两个已知问题（附录 D §4）—— `_market_gap_rows` 增加 `_gap_days` / `_check_gap_rows`（每个缺失交易日都要有数据、股票数 ≥ 近 5 日平均 90%）；`_today_rows` 的 `source="bs"` 增加 `_check_snapshot_rows`
+  - [x] D1 编写探测脚本 `tools/probe_sources.py`，含决策子命令 `decide`（附录 D §5）
+  - [x] D2 同步到服务器并实测（附录 D §6）：`em` 失败（Push2RateLimitError ×2，间隔 5 分钟；直接请求列表接口第 1 页 HTTP 200）、`tx` 成功（3,186 只 / 61.8 秒；与 BaoStock 的 OHLC 完全相等 1.0000）、`sina` 失败（HTTP 403 ×2）、`bs_day` 单日中位数 610.9 ms（10 日 84.7 ms）、`bs_parallel` 2/3 进程加速 1.27×/1.17×
+  - [x] D3 生成 `reports/probe/DECISION.md`（附录 D §7）：`SNAPSHOT_SOURCES = ["tx", "em", "sina", "bs"]`；`daily` 保持 16:30；`T = 36.4 分钟 ≤ 40 分钟` → 原设计调度（`RECONCILE_GROUPS=1`、`BS_WORKERS=1`、不推送预计耗时）；`BS_SEC_PER_CODE` 初版 0.6609（探测冷会话中位数 + 0.05），**系统测试复核后改为 0.2829**（全市场实测 3,186 只 / 901.56 秒 = 0.2829 秒/只；T = 15.6 分钟，仍属 ≤ 40 分钟档，调度不变）
+  - [x] D4 快照数据源链和腾讯适配器（附录 D §8）：`fetch_snapshot_tx`、`fetch_snapshot(today, warnings, last)`、`daily_update(source="auto")`、`config.SNAPSHOT_SOURCES/TX_BATCH/TX_INTERVAL/SINA_*`
+  - [x] D5 网页源都不可用时的调整：**不执行**（腾讯可用）
+  - [x] D6 BaoStock 调度参数和就绪检查（附录 D §10）：`bs_wait_ready`、`estimate_bs_minutes`、`config.BS_SEC_PER_CODE/BS_WORKERS/BS_READY_*/RECONCILE_GROUPS/BS_PUSH_MINUTES`、`reconcile_group`/`group_codes`；`main.py` 的 `daily` 改用 `source="auto"`，`catchup` 在补跑与抽检前调用 `bs_wait_ready`
+  - [x] D7 更新文档（附录 D §11）：`docs/DESIGN-SPEC.md` §2.3/§2.4/§3.5/§3.6、本文件；完成推送见 `reports/test/TEST_REPORT.md` §1.4
+- **验收**：每一步的验收标准见附录 D 对应章节；服务器上 `fetch_snapshot(today)` 实测成功（`tx`，3,185 只、23.98 秒、0 条致命问题），`DECISION.md` 中的方案已实施。离线测试：`tests/test_probe_sources.py` 21 个、`tests/test_snapshot_chain.py` 20 个，`tests/test_daily_update.py` 增加 5 个。
+- **遗留**：新浪 `hq.sinajs.cn` 从东京返回 403，未实现 `fetch_snapshot_sina`（字段位置按常见资料写在探测脚本里，未用真实响应验证）；东财在本机与东京服务器均被限流，`fetch_snapshot_em` 的 live 测试仍失败（由数据源链兜底，不影响 `daily`）。
+
 ## T08 补跑、每日抽检、周对账
 
 - **状态**：✅ 离线完成（2026-12-25）· 交付说明见 `reports/T08_delivery.md` · `tests/test_reconcile.py` 8 passed（live 项待真实库运行，见交付说明）
-- **依赖**：T07
+- **依赖**：T07、T07A（补跑和抽检前的就绪检查、对账分组、多进程参数按 `reports/probe/DECISION.md` 的结论）
 - **输入**：DESIGN_SPEC §3.6
 - **输出**（`data_manager.py`）：`daily_sample_check(today, report)`、`reconcile(days=10)`、每月第一个周六在 `reconcile` 中调用 `cross_check(50)`；补跑场景下 `daily_update(source="bs")` 的完整路径
 - **验收**（mock）：
@@ -276,7 +298,7 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
   - [x] 卡片显示止损亏损（含费）和往返费用（金额及占仓位的比例）；参考股数为 0 时显示 1 手止损亏损（含费）的金额和比例；简表最多 20 行；超过 30,000 字符时截断简表（`test_daily_report_contains_required_lines`、`test_compact_list_limited_to_20_rows`、`test_content_over_30000_chars_truncates_compact_list`）
   - [x] 推送末尾的操作纪律包含"成交当天收盘低于止损价时，次日开盘直接卖出"（golden 文件与 `test_daily_report_contains_required_lines`）
   - [x] 日志和告警内容中不出现完整 token（`test_send_markdown_retries_then_unsent`、`test_format_alert_redacts_token_and_truncates_traceback`）
-  - [ ] live：`python main.py notify-test` 能在手机上收到消息，markdown 渲染正常（T17 完成后验证；T15 已用 `test_live_send_markdown` 实测 `send_markdown` 真实送达，耗时 0.45 秒）
+  - [ ] live：`python main.py notify-test` 能在手机上收到消息，markdown 渲染正常（T17 完成后验证；T15 已用 `test_live_send_markdown` 实测 `send_markdown` 真实送达，耗时 0.45 秒；**2026-12-25 系统测试 T15-1：东京服务器 `main.py notify-test` → `notify-test: ok`**）
 
 ## T16 次日除权检查
 
@@ -292,8 +314,8 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 ## T17 `main.py` 调度入口
 
 - **状态**：✅ 已完成（2026-12-25）· 交付说明见 `reports/T17_delivery.md` · `tests/test_main.py` 17 passed · 真实库 `run_scan`（load_panel 400 根 + scan）4.2 秒 / RSS 385.5MB
-- **依赖**：T08、T13、T14、T15、T16
-- **输入**：DESIGN_SPEC §6、§7
+- **依赖**：T07A、T08、T13、T14、T15、T16
+- **输入**：DESIGN_SPEC §6、§7；`reports/probe/DECISION.md`（`daily` 使用 `source="auto"`，以及 `daily` 的运行时刻）
 - **输出**：`main.py`（argparse 子命令 init / daily / catchup / reconcile / backtest / notify-test；文件锁 `FileLock`；日志轮转 5MB × 3；state 管理；全局异常告警；回测前的内存估算 `estimate_backtest_mb`；报告文件写入 `reports/bt_<时间>/`）
 - **验收**：
   - [x] mock 时间：非交易日退出且不推送；北京时间 15:00 运行时退出；东京时间 00:30（北京时间 23:30）时日期按北京时间计算（`test_daily_exits_on_non_trading_day_and_before_run_not_before`、`test_beijing_date_used_when_tokyo_is_next_day`）
@@ -301,7 +323,7 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
   - [x] 同时启动两个进程 → 第二个进程立即退出（`test_file_lock_is_exclusive`、`test_second_instance_returns_immediately`）
   - [x] `catchup`：今天已推送 → 只执行每日抽检；已更新但未推送 → 重新扫描并推送；未更新 → 使用 BaoStock；抽检发现系统性问题且结果变化 → 发送更正推送，结果未变化 → 不发送（`test_catchup_*` 共 5 个）
   - [x] `backtest --robust` 生成 §4.10 列出的全部报告文件；内存估算超过 480MB 时拒绝运行（`test_backtest_robust_writes_all_report_files`、`test_backtest_refuses_when_memory_estimate_exceeds_limit`、`test_backtest_memory_estimate_matches_design_budget`）
-  - [ ] `daily --dry-run` 在真实库上完整运行并输出 markdown，耗时 < 2 分钟，`ru_maxrss` ≤ 400MB（东京服务器实测 2026-12-25：**在东财快照阶段失败**，`Push2RateLimitError` 连续 4 次，退出码 1、耗时 87.75 秒、RSS 174.7MB，库与 state 未改动；**说明东财 push2 对东京 IP 同样限流**，必须先做 T07A（附录 D，数据源链 + BaoStock 兜底）才能跑通 daily）
+  - [ ] `daily --dry-run` 在真实库上完整运行并输出 markdown，耗时 < 2 分钟，`ru_maxrss` ≤ 400MB（东京服务器实测 2026-12-25：**在东财快照阶段失败**，`Push2RateLimitError` 连续 4 次，退出码 1、耗时 87.75 秒、RSS 174.7MB，库与 state 未改动；**说明东财 push2 对东京 IP 同样限流**，必须先做 T07A（附录 D，数据源链 + BaoStock 兜底）才能跑通 daily。**T07A 完成后 2026-12-25 复测**：`daily --dry-run` 正常结束并输出 markdown（数据源 tx，写入 3,185 行、除权 8 只），最大内存 345MB ≤ 400MB；耗时 2:59.95（其中 BaoStock `query_stock_basic` 网络错误重试约 2 分钟，核心阶段腾讯快照 23.5 秒 + 校验/写库 17 秒 + 扫描 2.5 秒），见 `reports/test/TEST_REPORT.md` T17-1）
 
 ## T18 部署与端到端联调
 
@@ -309,6 +331,7 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 - **依赖**：T17
 - **输出**：`deploy/crontab.txt`（以及可选的 systemd 单元文件）、`README.md`（安装、冷启动、日常运维、回测、故障处理）
 - **验收**：
+  - [x] crontab 的运行时间按 `reports/probe/DECISION.md` 设置（本决策：至少一个网页源可用 → `daily` 保持北京时间 16:30 / 东京 17:30，`catchup` 19:15 JST，周六 `reconcile` 11:00 JST；与现有 `deploy/crontab.txt` 一致，无需改动）
   - [ ] 东京服务器上：`uv` 创建 3.12 虚拟环境 → `init` → `daily --dry-run` → `notify-test` 全部成功（`.venv` 已存在；`init` 全量约 4 小时，尚未执行）
   - [ ] 连续 5 个交易日自动运行，每天都收到推送（候选股或空仓观望），每天的 catchup 抽检修正数为 0 或可以解释（需要多日观察）
   - [ ] 人为断网后运行 daily → 收到告警；恢复网络后由 catchup 补跑并推送（需在服务器上按 `docs/TEST-PLAN.md` 执行）
@@ -321,3 +344,12 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 - **依赖**：T18
 - **输出**：`data/holdings.csv`（code、shares、entry_price、entry_date、stop），由使用者手动维护；每日报告增加"持仓"区：当前止损价、是否触发保本上移、是否收盘跌破 MA20 或 MA10、次日是否除权
 - **验收**：离场判断与 `simulate_exit` 共用同一套规则函数；每种提醒都有合成数据测试
+
+## T20 替代策略库与策略切换
+
+- **状态**：✅ 代码、测试与服务器验证已完成（2026-12-26）：X1–X11 全部落地；X12 在 `/opt/vcp_strategies` 上运行 `strategy-validate all`（区间 20211103–20261226，13 分钟，峰值 734MB），结果 ✅0 / 🟡0 / ❌7（`reports/strategies/COMPARE.md`）；`config.ACTIVE_STRATEGIES` 保持 `("vcp",)`；交付说明见 `reports/T20_delivery.md`
+- **依赖**：T12、T13、T14（建议在系统测试通过之后）
+- **输入**：`docs/STRATEGIES.md`（全文）
+- **说明**：把策略改为可切换的插件，在 VCP 之外实现 6 个替代策略，接入回测、风险闸门、扫描和推送，按统一标准验证每个策略的状态（通过 / 观察 / 未通过）。
+- **分步**：按 STRATEGIES §9 的 X1–X12 执行，每一步的验收标准见该表
+- **验收**：重构前后 VCP 的回测结果逐位相同；全部策略都有验证报告和状态（`reports/strategies/`）；`config.ACTIVE_STRATEGIES` 改一行即可切换
