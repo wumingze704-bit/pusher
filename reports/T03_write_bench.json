@@ -2,7 +2,7 @@
   "rows": 4250000,
   "plain_mb": 74.04,
   "delta_mb": 63.48,
-  "plain_write_seconds": 4.1,
-  "delta_write_seconds": 4.01,
+  "plain_write_seconds": 4.01,
+  "delta_write_seconds": 3.86,
   "read_three_columns_seconds": 0.02
 }

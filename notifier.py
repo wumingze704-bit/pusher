@@ -45,6 +45,28 @@ _CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩"
 SECTION_MAX_CANDIDATES = 5  # §2.6：每个策略一节，每节最多 5 只
 TOTAL_MAX_CANDIDATES = 15  # §2.6：全部合计最多 15 只
 OBSERVE_NOTE = "观察，不建议用真钱"  # §6.2：🟡 观察状态的标注（不给参考股数）
+PUSHABLE_STATUSES: tuple[str, ...] = ("通过", "观察")  # §6.2：只有这两档可以推送候选股
+
+
+def pushable_sections(sections) -> tuple[list, list]:
+    """§6.2：按验证状态把分节分成「可推送（通过 / 观察）」与「不推送（未通过 / 未验证）」。"""
+    pushable: list = []
+    blocked: list = []
+    for sec in sections or []:
+        status = str(getattr(sec, "status", "") or "")
+        (pushable if status in PUSHABLE_STATUSES else blocked).append(sec)
+    return pushable, blocked
+
+
+def _blocked_line(sec) -> str:
+    """被拦截的策略一行：名称、验证状态、已测试版本数。"""
+    status = str(getattr(sec, "status", "") or "") or "未验证"
+    icon = "❌ " if status == "未通过" else ""
+    text = f"- {getattr(sec, 'label', '')}（{getattr(sec, 'name', '')}）· {icon}{status}"
+    versions = int(getattr(sec, "versions_tested", 0) or 0)
+    if versions > 0:
+        text += f" · 已测试版本 {versions}"
+    return text
 _ENTRY_TEXT = {
     "break_above": "条件：股价 ≥ **{trigger:.2f}** 时，以 **{limit:.2f}** 限价买入",
     "dip_below": "条件：股价 ≤ **{trigger:.2f}** 时，以 **{limit:.2f}** 限价买入",
@@ -585,7 +607,17 @@ def _section_funnel_text(funnel) -> str:
     return "漏斗：" + (" → ".join(parts) if parts else "-")
 
 
-def _format_daily_sections(rep, res, sections) -> tuple[str, str]:
+def _blocked_note_lines(blocked) -> list[str]:
+    """被拦截的策略说明（§6.2：未通过 / 未验证的策略不推送候选股，只计算影子交易）。"""
+    if not blocked:
+        return []
+    lines = ["### 已跳过（未通过验证，不推送）", ""]
+    lines += [_blocked_line(sec) for sec in blocked]
+    lines += ["", "- 按 STRATEGIES §6.2，未通过 / 未验证的策略不推送候选股，只计算影子交易；`python main.py strategy-list` 查看状态。"]
+    return lines
+
+
+def _format_daily_sections(rep, res, sections, blocked=()) -> tuple[str, str]:
     """多策略 / 观察状态的分节推送（§2.6）：每节最多 5 只，全部合计最多 15 只。"""
     date = int(getattr(res, "date", 0) or getattr(rep, "date", 0) or 0)
     next_date = int(getattr(res, "next_date", 0) or 0)
@@ -623,22 +655,32 @@ def _format_daily_sections(rep, res, sections) -> tuple[str, str]:
                 lines.append("")
             total += len(shown)
         lines.append("")
+    if blocked:
+        lines += _blocked_note_lines(blocked)
+        lines.append("")
     summary = _short_summary(f"策略 {_fmt_hhmmss(date)} 候选{total}只")
     return summary, _assemble(lines, [], [*_holdings_tail(res), _DISCIPLINE])
 
 
-def format_daily(rep, res) -> tuple[str, str]:
-    """生成每日报告（§5 模板）：返回 (summary, markdown)。
+def _format_blocked(rep, res, blocked) -> tuple[str, str]:
+    """没有可推送的策略（§6.2）：只推送数据更新、闸门、被拦截的策略与持仓。"""
+    date = int(getattr(res, "date", 0) or getattr(rep, "date", 0) or 0)
+    regime = getattr(res, "regime", None)
+    level = _level_of(regime)
+    header = _fmt_header(rep, res, level)
+    lines = [f"## 空仓观望 · {_fmt_day(date)}", "", *header, ""]
+    lines += ["### 没有可推送的策略", ""]
+    lines += [_blocked_line(sec) for sec in blocked] or ["- （无）"]
+    lines += [
+        "",
+        "- 按 STRATEGIES §6.2，未通过 / 未验证的策略不推送候选股，只计算影子交易；"
+        "`python main.py strategy-list` 查看状态，`python main.py strategy-validate <名称>` 重新验证。",
+    ]
+    return _short_summary(f"VCP {_fmt_hhmmss(date)} 空仓观望"), _assemble(lines, [], [*_holdings_tail(res), _DISCIPLINE])
 
-    只启用 VCP 且不是「观察」状态时沿用原有版式（与既有 golden 文件逐字一致）；
-    多策略或出现「观察」状态时按策略分节（STRATEGIES §2.6）。
-    """
-    sections = list(getattr(res, "sections", None) or [])
-    legacy = not sections or (
-        len(sections) == 1 and str(sections[0].name) == "vcp" and str(getattr(sections[0], "status", "")) != "观察"
-    )
-    if not legacy:
-        return _format_daily_sections(rep, res, sections)
+
+def _format_legacy_vcp(rep, res) -> tuple[str, str]:
+    """单 VCP 的原有版式（§5 模板；与既有 golden 文件逐字一致）。"""
     date = int(getattr(res, "date", 0) or getattr(rep, "date", 0) or 0)
     next_date = int(getattr(res, "next_date", 0) or 0)
     regime = getattr(res, "regime", None)
@@ -663,6 +705,30 @@ def format_daily(rep, res) -> tuple[str, str]:
     summary_prefix = {"正常": "", "减半": "减半 ", "暂停": "暂停 "}[level]
     summary = _short_summary(f"{summary_prefix}VCP {_fmt_hhmmss(date)} 候选{len(candidates)}只")
     return summary, _assemble(prefix, compact_block, tail)
+
+
+def format_daily(rep, res) -> tuple[str, str]:
+    """生成每日报告（§5 模板）：返回 (summary, markdown)。
+
+    只启用 VCP 且验证状态为「通过」时沿用原有版式（与既有 golden 文件逐字一致）；
+    多策略或出现「观察」状态时按策略分节（STRATEGIES §2.6）。
+    §6.2：只有「通过 / 观察」的策略会推送候选股；未通过（或未验证）的策略不推送、只算影子交易。
+    """
+    sections = list(getattr(res, "sections", None) or [])
+    if sections:
+        pushable, blocked = pushable_sections(sections)
+        if not pushable:
+            return _format_blocked(rep, res, blocked)
+        legacy = (
+            len(pushable) == 1
+            and str(pushable[0].name) == "vcp"
+            and str(getattr(pushable[0], "status", "")) == "通过"
+            and not blocked
+        )
+        if not legacy:
+            return _format_daily_sections(rep, res, pushable, blocked)
+        return _format_legacy_vcp(rep, res)
+    return _format_legacy_vcp(rep, res)
 
 
 HOLDINGS_TITLE = "### 持仓（holdings.csv）"

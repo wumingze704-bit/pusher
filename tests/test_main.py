@@ -387,6 +387,41 @@ def test_backtest_memory_estimate_matches_design_budget():
     assert 300.0 < estimate < float(config.BACKTEST.MAX_BT_MEM_MB)
 
 
+def _section(name: str, status: str, codes=()):
+    """构造一个分节（候选股的 plan 只需有摘要用到的字段）。"""
+    regime = ve.RegimeState(date=TRADING_DAY, mult=1.0, level="正常", reasons=[], metrics={})
+    cands = [
+        SimpleNamespace(
+            code=code, name="", score=1.0, rs_pct=90.0, pattern=None, metrics={},
+            plan=SimpleNamespace(trigger=10.0, buy_limit=10.1, stop=9.5, ref_shares=100),
+        )
+        for code in codes
+    ]
+    sec = ve.ScanSection(
+        name=name, label=name, status=status, regime=regime, funnel={},
+        candidates=cands, compact_list=[], rejects=[],
+    )
+    return sec, regime
+
+
+def test_scan_digest_ignores_blocked_strategy_candidates():
+    """§6.2：未通过验证的策略不推送，其候选股变化不影响摘要（避免没有意义的更正推送）。"""
+    import dataclasses
+
+    sec_a, regime = _section("vcp", "未通过", (600001,))
+    sec_b, _ = _section("vcp", "未通过", (600002,))
+    base = ve.ScanResult(
+        date=TRADING_DAY, next_date=0, regime=regime, funnel={}, candidates=[], compact_list=[], rejects=[],
+        sections=[sec_a],
+    )
+    assert main.scan_digest(base) == main.scan_digest(dataclasses.replace(base, sections=[sec_b]))
+    ok_a, _ = _section("vcp", "通过", (600001,))
+    ok_b, _ = _section("vcp", "通过", (600002,))
+    left = dataclasses.replace(base, sections=[ok_a], candidates=ok_a.candidates)
+    right = dataclasses.replace(base, sections=[ok_b], candidates=ok_b.candidates)
+    assert main.scan_digest(left) != main.scan_digest(right)
+
+
 def test_scan_digest_changes_with_candidates():
     """推送摘要随候选股 / 闸门变化（更正判断依赖它）。"""
     base = main.scan_digest(_fake_scan(mult=1.0))

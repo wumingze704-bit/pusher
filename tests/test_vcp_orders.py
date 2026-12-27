@@ -383,7 +383,7 @@ def test_scan_result_formats_with_notifier():
     import notifier as nf
 
     panel, names = _vcp_panel(n_vcp=1, n_dummy=3)
-    res = ve.scan(panel, panel.dates.size - 1, SP_OFF, RP, CAP, names)
+    res = ve.scan(panel, panel.dates.size - 1, SP_OFF, RP, CAP, names, statuses={"vcp": "通过"})
     rep = dm.UpdateReport(date=res.date, source="em", rows_added=4, n_stocks=4)
 
     summary, md = nf.format_daily(rep, res)

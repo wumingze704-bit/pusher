@@ -864,6 +864,12 @@ finally:
 
 **硬规则**：数据更新失败时禁止继续扫描和推送候选股，只发送告警。
 
+**推送状态过滤（§6.2，2026-12-26 起实现）**：`nt.format_daily` 在读 `reports/strategies/STATUS.json` 后按验证状态过滤——
+只有「通过 / 观察」的**分节**会输出候选股（`notifier.pushable_sections`）；「未通过 / 未验证」的策略不推送候选股，
+只在报告末尾（或“没有可推送的策略”时在正文）列一行状态，它们照常算影子交易；`main.scan_digest` 同样不计被拦截策略的候选股，
+避免没有意义的更正推送。全部策略都被拦截时，日报是「## 空仓观望」+「### 没有可推送的策略」。
+无 `sections` 的旧调用（单 VCP 且状态为「通过」）仍走原有版式，与既有 golden 文件逐字一致。
+
 ### 6.3 部署（服务器时区为 Asia/Tokyo，中日两国都没有夏令时，可以直接写东京时间）
 
 ```
@@ -1031,6 +1037,7 @@ def send_correction(rep, res, reason: str) -> bool
 def send_alert(stage: str, exc: BaseException) -> None      # 永远不抛异常
 def send_report(title: str, md: str) -> bool                # 对账周报、回测摘要
 def format_holdings(rows) -> str                            # T19：日报的「持仓」段（空持仓返回 ""）
+def pushable_sections(sections) -> tuple[list, list]        # §6.2：分「通过/观察」与「未通过/未验证」两组
 ```
 
 ---

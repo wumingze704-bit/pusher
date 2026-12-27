@@ -153,14 +153,16 @@ def scan_digest(res) -> str:
     """候选股与价格（整数分）的摘要，用来判断是否需要发送更正推送（§3.6）。
 
     多策略 / 观察状态时把分节、策略名与验证状态也计入（单 VCP 的摘要与原来完全相同）。
+    §6.2：未通过 / 未验证的策略不推送，它们的候选股也不进摘要（只记一行状态），
+    这样"没有可推送的策略"时摘要不会因为被拦截策略的候选变化而抖动。
     """
     sections = list(getattr(res, "sections", None) or [])
-    multi = len(sections) > 1 or any(str(getattr(sec, "status", "")) == "观察" for sec in sections)
+    pushable, blocked = nt.pushable_sections(sections)
+    multi = len(pushable) > 1 or any(str(getattr(sec, "status", "")) == "观察" for sec in pushable) or bool(blocked)
     parts = []
     if multi:
-        for sec in sections:
-            tag = f"{sec.name}:{getattr(sec, 'status', '')}"
-            parts.append(tag)
+        for sec in pushable:
+            parts.append(f"{sec.name}:{getattr(sec, 'status', '')}")
             for cand in getattr(sec, "candidates", None) or []:
                 plan = cand.plan
                 parts.append(
@@ -168,6 +170,8 @@ def scan_digest(res) -> str:
                     f":{int(round(float(plan.buy_limit) * 100))}:{int(round(float(plan.stop) * 100))}"
                     f":{int(plan.ref_shares)}"
                 )
+        for sec in blocked:
+            parts.append(f"skip:{sec.name}:{getattr(sec, 'status', '')}")
     else:
         for cand in getattr(res, "candidates", None) or []:
             plan = cand.plan

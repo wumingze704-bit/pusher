@@ -104,15 +104,54 @@ def test_section_shows_tested_version_count():
 
 
 def test_vcp_single_without_observation_keeps_legacy_layout():
-    """只启用 VCP 且不是观察状态 → 沿用原有版式（既有 golden 文件依赖这一点）。"""
+    """只启用 VCP 且验证状态为「通过」→ 沿用原有版式（既有 golden 文件依赖这一点）。"""
     from tests.helpers import staggered_vcp_panel
 
     panel, names = staggered_vcp_panel(n_vcp=1, n_dummy=3, tail=60)
     t = int(panel.dates.size - 1 - 60)
-    res = ve.scan(panel, t, SP_OFF, RP, CAP, names)  # 默认 ACTIVE_STRATEGIES = ("vcp",)
+    res = ve.scan(panel, t, SP_OFF, RP, CAP, names, statuses={"vcp": "通过"})
     _summary, md = nt.format_daily(_rep(res), res)
     assert "## VCP 收盘扫描" in md
     assert "### 箱体" not in md and "策略收盘扫描" not in md
+
+
+# ---------------------------------------------------------------------------
+# §6.2：未通过 / 未验证的策略不推送（只计算影子交易）
+# ---------------------------------------------------------------------------
+
+
+def test_failed_section_is_not_pushed_at_all():
+    """只有「未通过」的策略时不推送候选股：报告里只给出状态说明。"""
+    res = _scan_one("box_breakout", "未通过")
+    summary, md = nt.format_daily(_rep(res), res)
+    assert "## 空仓观望" in md
+    assert "### 没有可推送的策略" in md
+    assert "箱体突破（box_breakout）· ❌ 未通过" in md
+    assert "策略收盘扫描" not in md
+    assert "- 条件：" not in md and "- 参考 " not in md and "参考股数" not in summary
+
+
+def test_unvalidated_section_is_not_pushed():
+    """没有验证记录（未验证）也不推送。"""
+    res = _scan_one("box_breakout", "")
+    _summary, md = nt.format_daily(_rep(res), res)
+    assert "### 没有可推送的策略" in md
+    assert "箱体突破（box_breakout）· 未验证" in md
+    assert "- 条件：" not in md
+
+
+def test_mixed_sections_push_only_validated_and_note_the_skipped():
+    """混合情况：通过的正常推送（带参考股数），未通过的不出现候选、只在末尾列一行。"""
+    ok = _scan_one("box_breakout", "通过")
+    bad = _scan_one("zt_pullback", "未通过")
+    res = _merge(ok, bad)
+    _summary, md = nt.format_daily(_rep(res), res)
+    assert "### 箱体突破（box_breakout）· 通过 · 闸门 正常" in md
+    assert "- 参考 " in md  # 通过状态给出参考股数
+    assert "### 涨停回调低吸（zt_pullback）· 未通过" not in md  # 未通过策略不单独成节
+    assert "### 已跳过（未通过验证，不推送）" in md
+    assert "涨停回调低吸（zt_pullback）· ❌ 未通过" in md
+    assert md.count("- 条件：") == 1  # 只有通过的那个策略给了条件单
 
 
 def test_weekly_strategy_health_report():
