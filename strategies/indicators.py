@@ -34,6 +34,30 @@ ELASTIC_ATRP = 0.03
 ELASTIC_BIG60 = 3
 
 
+def _rolling_mean_nan(x: np.ndarray, mask: np.ndarray, w: int) -> np.ndarray:
+    """滚动均值（忽略 NaN：分子分母各做一次逐偏移累加，N1）；分母为 0 时为 NaN。"""
+    arr = np.asarray(x, dtype=np.float64)
+    msk = np.asarray(mask, dtype=np.float64)
+    T, N = arr.shape
+    n = int(w)
+    out = np.full((T, N), np.nan, dtype=np.float32)
+    if T < n:
+        return out
+    for c0, c1 in B._col_chunks(T, N):
+        block = arr[:, c0:c1]
+        mblock = msk[:, c0:c1]
+        num = block[n - 1 :].copy()
+        den = mblock[n - 1 :].copy()
+        for k in range(1, n):
+            num += block[n - 1 - k : T - k]
+            den += mblock[n - 1 - k : T - k]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            res = np.where(den > 0, num / den, np.nan)
+        out[n - 1 :, c0:c1] = res.astype(np.float32)
+        del num, den, res
+    return out
+
+
 def _mean_cols(x: np.ndarray, w: int) -> np.ndarray:
     """滚动均值（N1，按列分块）：``rolling_sum(x, w) / w`` 后转 float32。"""
     arr = np.asarray(x)
@@ -51,6 +75,22 @@ def _mean_cols(x: np.ndarray, w: int) -> np.ndarray:
         np.divide(acc, float(n), out=acc)
         out[n - 1 :, c0:c1] = acc.astype(np.float32)
         del acc
+    return out
+
+
+def _rank_pct_1d(values: np.ndarray) -> np.ndarray:
+    """一维数组的百分位（0–100，并列取平均名次）。"""
+    n = int(values.size)
+    if n == 0:
+        return np.zeros(0, dtype=np.float64)
+    order = np.argsort(values, kind="stable")
+    ordered = values[order]
+    starts = np.flatnonzero(np.r_[True, ordered[1:] != ordered[:-1]])
+    ends = np.r_[starts[1:], n]
+    avg_rank = (starts + 1.0 + ends) / 2.0
+    ranks = np.repeat(avg_rank, ends - starts)
+    out = np.empty(n, dtype=np.float64)
+    out[order] = ranks / n * 100.0
     return out
 
 
@@ -276,6 +316,82 @@ class Shared:
             return out
 
         return self._const(f"volmean{int(w)}_{int(shift)}", build)
+
+    # ---- T21 扩展数据：换手率 / 行业 ---------------------------------------
+
+    @property
+    def turn(self) -> np.ndarray | None:
+        """换手率（%）：T×N float32；面板没带扩展数据（``data/extras.parquet``）时为 None。"""
+        raw = getattr(self.panel, "turn", None)
+        if raw is None:
+            return None
+        return self._const("turn", lambda: np.asarray(raw, dtype=np.float32))
+
+    def turn_mean(self, w: int, shift: int = 0) -> np.ndarray | None:
+        """近 ``w`` 日换手率均值（忽略 NaN；``shift`` 向后平移天数）；没有 turn 时返回 None。"""
+        if self.turn is None:
+            return None
+
+        def build() -> np.ndarray:
+            turn = self.turn
+            mask = np.isfinite(turn)
+            mean = _rolling_mean_nan(np.where(mask, turn, 0.0), mask, int(w))
+            if int(shift) <= 0:
+                return mean
+            out = np.full(mean.shape, np.nan, dtype=np.float32)
+            out[int(shift) :] = mean[: mean.shape[0] - int(shift)]
+            return out
+
+        return self._const(f"turn_mean{int(w)}_{int(shift)}", build)
+
+    @property
+    def industry(self) -> np.ndarray | None:
+        """行业编号（N, int16；-1 = 未知）；面板没带行业分类（``data/industry.parquet``）时为 None。"""
+        raw = getattr(self.panel, "industry", None)
+        return None if raw is None else np.asarray(raw, dtype=np.int16)
+
+    def industry_momentum_pct(self, window: int = 20, min_members: int = 5) -> np.ndarray | None:
+        """行业等权 ``window`` 日涨幅在当日各行业中的百分位（T×N float32，0–100）；没有行业数据返回 None。
+
+        每个交易日：对 ``eligible`` 且涨幅有效的股票按行业求等权均值（成分数 < ``min_members`` 的行业不计），
+        在该日所有有效行业里排名（并列取平均名次），再把结果广播回个股（行业未知 → NaN）。
+        注意：行业分类是**当前快照**（BaoStock 只给当前分类），回测用它含幸存者偏差。
+        """
+        if self.industry is None:
+            return None
+
+        def build() -> np.ndarray:
+            ind = np.asarray(self.industry, dtype=np.int64)
+            close = self.close
+            T, N = close.shape
+            out = np.full((T, N), np.nan, dtype=np.float32)
+            n_ind = int(ind.max()) + 1 if N else 0
+            if n_ind <= 0:
+                return out
+            ret = np.full((T, N), np.nan, dtype=np.float32)
+            w = int(window)
+            if T > w:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    np.divide(close[w:], close[:-w], out=ret[w:])
+                ret[w:] -= 1.0
+            eligible = self.eligible
+            known = ind >= 0
+            for t in range(w, T):
+                idx = np.flatnonzero(eligible[t] & known & np.isfinite(ret[t]))
+                if idx.size == 0:
+                    continue
+                groups = ind[idx]
+                sums = np.bincount(groups, weights=ret[t, idx].astype(np.float64), minlength=n_ind)
+                cnts = np.bincount(groups, minlength=n_ind)
+                valid = cnts >= int(min_members)
+                if not bool(valid.any()):
+                    continue
+                pct = np.full(n_ind, np.nan, dtype=np.float32)
+                pct[valid] = _rank_pct_1d(sums[valid] / cnts[valid]).astype(np.float32)
+                out[t] = np.where(known, pct[np.clip(ind, 0, n_ind - 1)], np.nan)
+            return out
+
+        return self._const(f"ind_mom_pct{int(window)}_{int(min_members)}", build)
 
 
 

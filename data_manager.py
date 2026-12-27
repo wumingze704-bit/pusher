@@ -703,6 +703,8 @@ class Panel:
     traded: np.ndarray  # (T, N) bool
     is_st: np.ndarray  # (T, N) bool
     listed_days: np.ndarray  # (T, N) int16
+    turn: np.ndarray | None = None  # (T, N) float32 换手率 %（T21；data/extras.parquet，缺失为 None）
+    industry: np.ndarray | None = None  # (N,) int16 行业编号（-1 = 未知；T21，当前快照）
 
 
 @dataclass
@@ -1471,7 +1473,7 @@ def _stream_panel(path: Path, dates: np.ndarray, codes: np.ndarray, arrays: dict
     return first_dates, anomalies
 
 
-def load_panel(n_bars: int | None = None, end_date: int | None = None) -> Panel:
+def load_panel(n_bars: int | None = None, end_date: int | None = None, with_extras: bool = False) -> Panel:
     """加载 T×N 宽表面板（§3.3、§3.7；T04）。
 
     - 按小块流式读取全历史推导每行的累计复权因子 ``G``（固定锚点 ``g_base``、float64 顺序累乘），
@@ -1503,6 +1505,9 @@ def load_panel(n_bars: int | None = None, end_date: int | None = None) -> Panel:
     for name in _PANEL_FILL_COLUMNS:
         arrays[name] = _fill_forward(arrays[name], traded, copy=False)
     listed_days = _panel_listed_days(dates, codes, cal, _load_meta(), first_dates, data_dates)
+    # T21 扩展数据（换手率 / 行业）：只在调用方明确需要时加载（默认不加载，实盘 400 根面板的内存预算不变）
+    extras = _load_extras_wide(dates, codes) if with_extras else None
+    industry = _industry_ids(codes) if with_extras else None
     logger.info("面板已加载：%d 个交易日 × %d 只股票（%d–%d，n_bars=%s）", t_len, n_codes, d0, d1, n_bars)
     trim_memory()  # 把读取阶段的空闲堆页还给系统（后续特征计算沿用同一进程）
     return Panel(
@@ -1521,6 +1526,8 @@ def load_panel(n_bars: int | None = None, end_date: int | None = None) -> Panel:
         traded=traded,
         is_st=arrays["is_st"],
         listed_days=listed_days,
+        turn=None if extras is None else extras.get("turn"),
+        industry=industry,
     )
 
 
@@ -4071,5 +4078,140 @@ def next_day_ex_notes(codes, next_day: int) -> dict[int, str]:
         if ratio > 0.0:
             parts.append(f"每 10 股送转 {ratio * 10:.2f} 股")
         out[code_int] = "；".join(parts)
+    return out
+
+# ---------------------------------------------------------------------------
+# T21 扩展数据：换手率 / 估值（data/extras.parquet）与行业分类（data/industry.parquet）
+# ---------------------------------------------------------------------------
+
+EXTRAS_COLUMNS: tuple[str, ...] = ("code", "date", "turn", "pe_ttm", "pb_mrq")
+INDUSTRY_COLUMNS: tuple[str, ...] = ("code", "industry", "classification", "updated")
+EXTRAS_SCHEMA = pa.schema(
+    [
+        pa.field("code", pa.int32()),
+        pa.field("date", pa.int32()),
+        pa.field("turn", pa.float32()),
+        pa.field("pe_ttm", pa.float32()),
+        pa.field("pb_mrq", pa.float32()),
+    ]
+)
+INDUSTRY_SCHEMA = pa.schema(
+    [
+        pa.field("code", pa.int32()),
+        pa.field("industry", pa.string()),
+        pa.field("classification", pa.string()),
+        pa.field("updated", pa.int32()),
+    ]
+)
+
+
+def _normalize_industry(raw: pd.DataFrame, today: int) -> pd.DataFrame:
+    """BaoStock ``query_stock_industry`` → 标准列（只留主板、一只一行）。"""
+    rows: list[dict] = []
+    for item in raw.to_dict("records") if raw is not None else []:
+        text = str(item.get("code") or "").strip()
+        if "." not in text:
+            continue
+        try:
+            code = parse_bs_code(text)
+        except ValueError:
+            continue
+        if not is_main_board(code):
+            continue
+        rows.append(
+            {
+                "code": int(code),
+                "industry": str(item.get("industry") or "").strip(),
+                "classification": str(item.get("industryClassification") or "").strip(),
+                "updated": int(_parse_int_date(item.get("updateDate")) or int(today)),
+            }
+        )
+    frame = pd.DataFrame(rows, columns=list(INDUSTRY_COLUMNS))
+    if len(frame) == 0:
+        return frame
+    return frame.drop_duplicates(subset=["code"], keep="last").sort_values("code").reset_index(drop=True)
+
+
+def refresh_industry() -> pd.DataFrame:
+    """刷新行业分类（T21）→ ``data/industry.parquet``；失败时回退本地缓存（没有缓存则抛 DataSourceError）。
+
+    注意：BaoStock 只提供**当前**行业分类，已退市股票的 ``industry`` 为空 —— 用行业做历史回测有幸存者偏差。
+    """
+    path = Path(config.PATHS.industry_file)
+    today = _today()
+    try:
+        with bs_session():
+            raw = bs_query("query_stock_industry")
+        frame = _normalize_industry(raw, today)
+        if len(frame) == 0:
+            raise DataSourceError("query_stock_industry 返回空结果")
+        table = pa.Table.from_pandas(frame, schema=INDUSTRY_SCHEMA, preserve_index=False)
+        _write_atomic(table, path)
+    except Exception as exc:  # noqa: BLE001 - 刷新失败回退缓存
+        logger.warning("刷新行业分类失败：%s", _short_error(exc))
+        cached = load_industry()
+        if cached is None or len(cached) == 0:
+            raise DataSourceError("行业分类不可用：刷新失败且没有本地缓存") from exc
+        logger.warning("行业分类使用本地缓存（%d 只）", len(cached))
+        return cached
+    logger.info("行业分类已刷新：主板 %d 只、行业 %d 个", len(frame), frame["industry"].nunique())
+    return frame
+
+
+def load_industry() -> pd.DataFrame | None:
+    """读取 ``data/industry.parquet``（不存在或损坏时返回 None）。"""
+    path = Path(config.PATHS.industry_file)
+    if not path.exists():
+        return None
+    try:
+        return pq.read_table(path).to_pandas()
+    except Exception as exc:  # noqa: BLE001 - 读不到就当没有
+        logger.warning("读取行业分类失败：%s", _short_error(exc))
+        return None
+
+
+def _industry_ids(codes: np.ndarray) -> np.ndarray | None:
+    """把行业映射成 ``(N,) int16`` 的行业编号（-1 = 未知/无行业）；没有行业文件返回 None。"""
+    frame = load_industry()
+    if frame is None or len(frame) == 0:
+        return None
+    names = sorted({str(x) for x in frame["industry"].tolist() if str(x).strip()})
+    if not names or len(names) > 30000:
+        return None
+    index = {name: idx for idx, name in enumerate(names)}
+    lookup = {int(code): index.get(str(industry).strip(), -1)
+              for code, industry in zip(frame["code"], frame["industry"])}
+    out = np.full(int(np.asarray(codes).size), -1, dtype=np.int16)
+    for pos, code in enumerate(np.asarray(codes).tolist()):
+        out[pos] = int(lookup.get(int(code), -1))
+    return out
+
+
+def _load_extras_wide(dates: np.ndarray, codes: np.ndarray, columns=("turn",)) -> dict[str, np.ndarray] | None:
+    """``data/extras.parquet`` 的指定列 → T×N 宽表（float32；缺失为 NaN，停牌日也一样）；没有文件返回 None。"""
+    path = Path(config.PATHS.extras_file)
+    if not path.exists():
+        return None
+    wanted = [str(name) for name in columns]
+    try:
+        table = pq.read_table(path, columns=["code", "date", *wanted])
+    except Exception as exc:  # noqa: BLE001 - 读不到就当没有
+        logger.warning("读取扩展数据失败（%s）：%s", path.name, _short_error(exc))
+        return None
+    dates = np.asarray(dates, dtype=np.int64)
+    codes = np.asarray(codes, dtype=np.int64)
+    T, N = int(dates.size), int(codes.size)
+    out = {name: np.full((T, N), np.nan, dtype=np.float32) for name in wanted}
+    day_col = table.column("date").to_numpy().astype(np.int64)
+    code_col = table.column("code").to_numpy().astype(np.int64)
+    ti = np.clip(np.searchsorted(dates, day_col), 0, T - 1)
+    ji = np.clip(np.searchsorted(codes, code_col), 0, N - 1)
+    keep = (dates[ti] == day_col) & (codes[ji] == code_col)
+    if not bool(keep.any()):
+        return out
+    rows, cols = ti[keep], ji[keep]
+    for name in wanted:
+        values = table.column(name).to_numpy(zero_copy_only=False)[keep].astype(np.float32)
+        out[name][rows, cols] = values
     return out
 

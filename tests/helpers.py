@@ -71,6 +71,8 @@ def make_panel(
     traded=None,
     is_st=None,
     listed_days=None,
+    turn=None,
+    industry=None,
 ) -> dm.Panel:
     """由简单价格序列（元）构造 ``data_manager.Panel``。
 
@@ -115,6 +117,10 @@ def make_panel(
     if date_arr.shape != (n_days,):
         raise ValueError(f"dates 长度应为 {n_days}，实际 {date_arr.shape}")
 
+    turn32 = None if turn is None else _resolve(turn, shape, np.nan, np.float32, "turn")
+    industry16 = None if industry is None else np.asarray(industry, dtype=np.int16)
+    if industry16 is not None and industry16.shape != (n_codes,):
+        raise ValueError(f"industry 长度应为 {n_codes}，实际 {industry16.shape}")
     return dm.Panel(
         dates=np.ascontiguousarray(date_arr),
         codes=np.ascontiguousarray(code_arr),
@@ -131,6 +137,8 @@ def make_panel(
         traded=traded_b,
         is_st=st_b,
         listed_days=listed16,
+        turn=turn32,
+        industry=industry16,
     )
 
 
@@ -244,12 +252,17 @@ def staggered_vcp_panel(
 
 
 def truncate_panel(panel: dm.Panel, t: int) -> dm.Panel:
-    """截断到前 ``t + 1`` 行（R6 截断不变性测试用）。"""
+    """截断到前 ``t + 1`` 行（R6 截断不变性测试用）；T21 的 turn / industry 一并保留。"""
     if not 0 <= t < panel.dates.size:
         raise ValueError(f"t 超出范围：{t}")
     rows = slice(0, t + 1)
     fields = {name: np.ascontiguousarray(getattr(panel, name)[rows]) for name in _PANEL_FIELDS_2D}
-    return dm.Panel(dates=np.ascontiguousarray(panel.dates[rows]), codes=np.ascontiguousarray(panel.codes), **fields)
+    turn = getattr(panel, "turn", None)
+    return dm.Panel(
+        dates=np.ascontiguousarray(panel.dates[rows]), codes=np.ascontiguousarray(panel.codes), **fields,
+        turn=None if turn is None else np.ascontiguousarray(turn[rows]),
+        industry=None if getattr(panel, "industry", None) is None else np.array(panel.industry, copy=True),
+    )
 
 
 def poison_panel(panel: dm.Panel, d: int, seed: int = 1234) -> dm.Panel:
@@ -281,7 +294,17 @@ def poison_panel(panel: dm.Panel, d: int, seed: int = 1234) -> dm.Panel:
         fields["traded"][rows] = rng.random(shape) < 0.8
         fields["is_st"][rows] = rng.random(shape) < 0.2
         fields["listed_days"][rows] = rng.integers(0, 4000, size=shape).astype(np.int16)
-    return dm.Panel(dates=np.array(panel.dates, copy=True), codes=np.array(panel.codes, copy=True), **fields)
+    turn = getattr(panel, "turn", None)
+    if turn is not None:
+        turn_new = np.array(turn, copy=True)
+        if d + 1 < n_days:
+            turn_new[d + 1 :] = rng.uniform(0.1, 20.0, size=(n_days - d - 1, n_codes)).astype(np.float32)
+    industry = getattr(panel, "industry", None)
+    return dm.Panel(
+        dates=np.array(panel.dates, copy=True), codes=np.array(panel.codes, copy=True), **fields,
+        turn=None if turn is None else turn_new,
+        industry=None if industry is None else np.array(industry, copy=True),
+    )
 
 
 def rss_mb() -> float:

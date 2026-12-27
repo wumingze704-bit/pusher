@@ -245,6 +245,8 @@ class Paths:
     log_dir: Path
     report_dir: Path
     holdings_file: Path = Path("data/holdings.csv")  # T19：使用者手动维护的持仓表
+    extras_file: Path = Path("data/extras.parquet")  # T21：换手率 / 估值（BaoStock 日线回填）
+    industry_file: Path = Path("data/industry.parquet")  # T21：行业分类（当前快照）
 
     @classmethod
     def under(cls, root: Path | str) -> "Paths":
@@ -263,6 +265,8 @@ class Paths:
             log_dir=base / "logs",
             report_dir=base / "reports",
             holdings_file=data_dir / "holdings.csv",
+            extras_file=data_dir / "extras.parquet",
+            industry_file=data_dir / "industry.parquet",
         )
 
     @property

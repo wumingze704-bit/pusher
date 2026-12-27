@@ -341,6 +341,27 @@ load_panel(n_bars: int | None, end_date: int | None) -> Panel
 
 ---
 
+### 3.9 扩展数据：换手率 / 估值 / 行业（T21，2026-12-27）
+
+原始日线只有 OHLC / 成交量 / 成交额。为了让策略能用"占流通盘的比例"和"板块轮动"这两类信息，
+在不改 `daily.parquet` schema 的前提下增加两个独立文件：
+
+| 文件 | 列 | 来源 | 刷新方式 |
+| --- | --- | --- | --- |
+| `data/extras.parquet` | `code, date, turn, pe_ttm, pb_mrq` | BaoStock `query_history_k_data_plus`（`turn/peTTM/pbMRQ`，不复权口径） | `python tools/backfill_extras.py`（断点续传；每 200 只一个批次写到 `data/extras/extras_XXXX.parquet`，结束时合并） |
+| `data/industry.parquet` | `code, industry, classification, updated` | BaoStock `query_stock_industry`（证监会行业分类） | `data_manager.refresh_industry()`（一次查询） |
+
+- **面板集成**：`load_panel(..., with_extras=True)` 才读这两个文件并挂到 `Panel` 上：
+  `panel.turn`（T×N float32 换手率 %，缺失 NaN）、`panel.industry`（N int16 行业编号，-1 = 未知）。
+  默认 `with_extras=False`，实盘 400 根面板的内存预算不变；`main.py` 只在被选策略声明了 `extras`
+  时才传 `with_extras=True`（`main._needs_extras`）。
+- **特征**（`strategies/indicators.py::Shared`）：`turn`、`turn_mean(w, shift)`（忽略 NaN 的 N1 滚动均值）、
+  `industry`、`industry_momentum_pct(window, min_members)`（当日各行业等权 N 日涨幅在行业间的百分位，广播回个股）。
+- **已知偏差**：行业分类只有**当前快照**、已退市股票的 `industry` 为空 → 用行业做的历史回测含幸存者偏差；
+  `peTTM / pbMRQ` 随季报更新（回填成日频序列，未做 point-in-time 修正）。
+
+---
+
 ## 4. 策略引擎 `vcp_engine.py`
 
 ### 4.0 防未来函数与数值一致性规则（硬约束）

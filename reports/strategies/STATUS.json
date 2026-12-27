@@ -282,5 +282,40 @@
       "random_pct": 100.0,
       "sensitivity_flag": true
     }
+  },
+  "industry_momentum": {
+    "status": "未通过",
+    "validated_at": 20261227,
+    "versions_tested": 1,
+    "params": {
+      "IND_WINDOW": 20,
+      "IND_PCT_MIN": 90.0,
+      "RS_MIN_PCT": 85.0,
+      "MA_TREND": 60
+    },
+    "oos_start": 20241205,
+    "oos": {
+      "n_trades": 0,
+      "win_rate": 0.0,
+      "expectancy_r": 0.0,
+      "profit_factor": 0.0,
+      "expectancy_r_fee2": 0.0,
+      "max_drawdown": 0.1268886693187593
+    },
+    "metrics": {
+      "is_n": 33,
+      "is_expectancy": -0.18496124124960625,
+      "is_profit_factor": 0.6317512083044344,
+      "oos_n": 0,
+      "oos_expectancy": 0.0,
+      "oos_profit_factor": 0.0,
+      "oos_pf": 0.0,
+      "oos_expectancy_fee2": 0.0,
+      "oos_profit_factor_fee2": 0.0,
+      "max_drawdown": 0.1268886693187593,
+      "total_return": -0.07936718561342548,
+      "random_pct": 100.0,
+      "sensitivity_flag": true
+    }
   }
 }

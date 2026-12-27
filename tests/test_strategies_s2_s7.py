@@ -31,6 +31,8 @@ NEGATIVES: dict[str, tuple[str, str, str]] = {
     "zt_pullback": ("few_zt", "shallow_pullback", "no_volume_shrink"),
     "panic_rebound": ("no_panic", "weak_before", "small_drop"),
     "oversold_bounce": ("no_uptrend", "shallow_drop", "no_volume_shrink"),
+    "industry_momentum": ("weak_industry", "wide_pullback", "low_rs"),
+    "low_turn_trend": ("high_turn", "no_trend", "low_ret20"),
 }
 
 
@@ -119,7 +121,7 @@ def test_strategy_entry_types_match_spec():
     """入场类型（§2.3）：S3（涨停回调低吸）与 S8（超跌反弹）是 ``dip_below``，其余都是 ``break_above``。"""
     for name in strategies.STRATEGY_NAMES:
         strat = strategies.get_strategy(name)
-        expected = ENTRY_DIP_BELOW if name in ("zt_pullback", "oversold_bounce") else "break_above"
+        expected = ENTRY_DIP_BELOW if name in ("zt_pullback", "oversold_bounce", "industry_momentum") else "break_above"
         assert getattr(strat, "entry_type", "break_above") == expected
 
 

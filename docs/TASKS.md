@@ -378,3 +378,24 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
 - **说明**：把策略改为可切换的插件，在 VCP 之外实现 6 个替代策略，接入回测、风险闸门、扫描和推送，按统一标准验证每个策略的状态（通过 / 观察 / 未通过）。
 - **分步**：按 STRATEGIES §9 的 X1–X12 执行，每一步的验收标准见该表
 - **验收**：重构前后 VCP 的回测结果逐位相同；全部策略都有验证报告和状态（`reports/strategies/`）；`config.ACTIVE_STRATEGIES` 改一行即可切换
+
+## T21 扩展数据（换手率 / 估值 / 行业）与研究策略 S9 / S10
+
+- **状态**：✅ 数据层与两个研究策略已完成（2026-12-27）· 规格见 `docs/DESIGN-SPEC.md` §3.9 · 过程与结论见 `docs/STRATEGY-RESEARCH.md`（第二轮）
+- **背景**：现有 8 个策略全部 ❌；项目所有者只有主板权限、系统是盘后推送 → "换标的 / 换执行"都不成立，只剩"换数据"
+- **输出**：
+  - `data/extras.parquet`（`code, date, turn, pe_ttm, pb_mrq`，3,966,287 行 / 42.8 MB，BaoStock 日线回填；
+    工具 `tools/backfill_extras.py`：断点续传、`--slice/--part-offset` 分片、`--merge-only` 合并）
+  - `data/industry.parquet`（`code, industry, classification, updated`，3,488 只 / 82 个证监会行业；`data_manager.refresh_industry()`）
+  - `Panel.turn` / `Panel.industry`（`load_panel(with_extras=True)`，默认不加载；`main._needs_extras` 按策略声明决定）
+  - `Shared.turn / turn_mean / industry / industry_momentum_pct`（`strategies/indicators.py`）
+  - **S9 `industry_momentum`（行业动量）** 与 **S10 `low_turn_trend`（低换手趋势）**：`strategies/*.py` + 夹具（各 1 正 3 负）+ §3.2 通用测试
+  - 数据装载与策略测试：`tests/test_extras.py` 5 个；离线 **749 passed**
+- **验收**：
+  - [x] `data/extras.parquet` 覆盖 20211102–20261225、3,966,287 行（与 `daily.parquet` 的 3,962,252 行同量级）；`data/industry.parquet` 3,488 只 / 82 行业
+  - [x] `load_panel(with_extras=True)` 挂上 turn / industry；默认 `with_extras=False` 时 `panel.turn is None`（实盘内存预算不变）
+  - [x] 两个策略的 R6 截断 / R9 投毒 / scan↔backtest parity / `check_plan` 与正负样本测试全部通过
+  - [x] S9 按 §6.2 验证：**❌ 未通过（版本 1）**（`reports/strategies/COMPARE.md`）；S10 的 §6.2 验证与全区间回测在提交时仍在后台运行
+        （样本内 2 个变体期望 −0.17 / −0.43 已判负；补跑 `python main.py strategy-validate low_turn_trend`）；结论写入 `docs/STRATEGY-RESEARCH.md`
+  - [x] 结论：已验证的 9 个策略仍 **✅0 / 🟡0 / ❌9**（S10 待补），`config.ACTIVE_STRATEGIES = ("vcp",)` 不变；数据资产保留供以后使用
+  - [x] 顺带修复：R6 审计的截断视图 `vcp_engine._panel_prefix` 现在也保留 `turn` / `industry`（否则 T21 策略的 `backtest` 审计会报错）

@@ -196,6 +196,18 @@ def load_names() -> dict[int, str]:
     return {int(code): str(name) for code, name in zip(meta["code"], meta["name"])}
 
 
+def _needs_extras(names) -> bool:
+    """这些策略是否需要 T21 扩展数据（换手率 / 行业）——只有声明了 ``extras`` 的策略才加载。"""
+    for name in names or []:
+        try:
+            strat = strategies.get_strategy(str(name))
+        except Exception:  # noqa: BLE001 - 未知策略名不影响加载
+            continue
+        if getattr(strat, "extras", ()):
+            return True
+    return False
+
+
 def _attach_holdings(res, panel, next_day: int):
     """T19：把持仓提醒挂到扫描结果上（``data/holdings.csv`` → ``ve.evaluate_holdings`` → 次日除权）。
 
@@ -229,7 +241,10 @@ def _attach_holdings(res, panel, next_day: int):
 
 def run_scan(today: int):
     """实盘扫描：加载面板 → ``vcp_engine.scan``（已启用的策略逐个分节）→ 次日除权检查（§6.2）→ 持仓提醒（T19）。"""
-    panel = dm.load_panel(n_bars=int(config.STRATEGY.LIVE_LOAD_BARS), end_date=int(today))
+    panel = dm.load_panel(
+        n_bars=int(config.STRATEGY.LIVE_LOAD_BARS), end_date=int(today),
+        with_extras=_needs_extras(config.ACTIVE_STRATEGIES),
+    )
     if int(panel.dates[-1]) != int(today):
         raise dm.DataIntegrityError(f"面板最新交易日 {int(panel.dates[-1])} 不是今天 {int(today)}")
     records = sv.load_status()
@@ -415,7 +430,9 @@ def format_reconcile(result: dict) -> str:
 def strategy_health_md(date: int) -> str:
     """每周策略体检（STRATEGIES §6.4）：失败只记日志，不影响对账周报。"""
     try:
-        panel = dm.load_panel(n_bars=int(config.STRATEGY.LIVE_LOAD_BARS))
+        panel = dm.load_panel(
+            n_bars=int(config.STRATEGY.LIVE_LOAD_BARS), with_extras=_needs_extras(strategies.STRATEGY_NAMES)
+        )
         rows = sv.strategy_health(panel)
         return nt.format_strategy_health(rows, date=date)
     except Exception as exc:  # noqa: BLE001 - 体检失败不影响周报
@@ -552,7 +569,9 @@ def cmd_backtest(args) -> int:
             print(message)
             return EXIT_ERROR
         logger.info("回测内存估算 %.1fMB（%d 只 × %d 个交易日）", estimate, n_codes, n_bars)
-        panel = dm.load_panel(n_bars=int(config.STRATEGY.RETENTION_BARS), end_date=end)
+        panel = dm.load_panel(
+            n_bars=int(config.STRATEGY.RETENTION_BARS), end_date=end, with_extras=_needs_extras(names)
+        )
         dm.trim_memory()  # 先把读取阶段释放的堆页还给系统，再计算特征（T12-1 的 480MB 预算）
         res = ve.backtest(
             panel, start, end, config.STRATEGY, config.RISK, config.BACKTEST, float(config.CAPITAL),
@@ -668,7 +687,10 @@ def cmd_strategy_validate(args) -> int:
                 raise ValueError(f"未注册的策略：{target}（已注册：{', '.join(strategies.STRATEGY_NAMES)}）")
             names = [target]
         end_arg = getattr(args, "end", None)
-        panel = dm.load_panel(n_bars=int(config.STRATEGY.RETENTION_BARS), end_date=int(end_arg) if end_arg else None)
+        panel = dm.load_panel(
+            n_bars=int(config.STRATEGY.RETENTION_BARS), end_date=int(end_arg) if end_arg else None,
+            with_extras=_needs_extras(names),
+        )
         dm.trim_memory()
         start = int(panel.dates[0]) if getattr(args, "start", None) is None else int(args.start)
         end = int(panel.dates[-1]) + 1 if end_arg is None else int(end_arg)

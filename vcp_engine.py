@@ -2241,11 +2241,19 @@ _PANEL_FIELDS: tuple[str, ...] = (
 
 
 def _panel_prefix(panel, t: int):
-    """截断到前 ``t + 1`` 行的面板视图（R6 复核用；只读字段）。"""
+    """截断到前 ``t + 1`` 行的面板视图（R6 复核用；只读字段，T21 的 turn / industry 一并保留）。"""
     from types import SimpleNamespace
 
     fields = {name: np.asarray(getattr(panel, name))[: t + 1] for name in _PANEL_FIELDS}
-    return SimpleNamespace(dates=np.asarray(panel.dates)[: t + 1], codes=np.asarray(panel.codes), **fields)
+    turn = getattr(panel, "turn", None)
+    industry = getattr(panel, "industry", None)
+    return SimpleNamespace(
+        dates=np.asarray(panel.dates)[: t + 1],
+        codes=np.asarray(panel.codes),
+        turn=None if turn is None else np.asarray(turn)[: t + 1],
+        industry=None if industry is None else np.asarray(industry),
+        **fields,
+    )
 
 
 def _ma_naive(column: np.ndarray, w: int) -> list[float]:

@@ -33,6 +33,9 @@ def _build(
     lim_target: np.ndarray | None = None,
     lim_other: np.ndarray | None = None,
     helper_lim: dict[int, np.ndarray] | None = None,
+    turn_target: np.ndarray | None = None,
+    turn_other: float = 2.0,
+    industry: list[int] | None = None,
 ):
     """目标股 + 若干市场股 = 面板（末尾自动补 ``TAIL`` 根，信号日不变）。"""
     del n_days
@@ -55,8 +58,13 @@ def _build(
         lim[:, int(col)] = np.concatenate([np.asarray(flags, dtype=np.uint8), np.zeros(TAIL, dtype=np.uint8)])
     codes = [600000 + i for i in range(n_codes)]
     names = {code: f"股票{i:02d}" for i, code in enumerate(codes)}
+    turn = None
+    if turn_target is not None:
+        turn = np.full(close.shape, float(turn_other), dtype=np.float64)
+        turn[:, 0] = _pad(np.asarray(turn_target, dtype=np.float64))
     panel = make_panel(
         close, codes=codes, high=high, low=low, volume=volume, lim=lim, listed_days=400, dates=None,
+        turn=turn, industry=industry,
     )
     return panel, names
 
@@ -359,6 +367,79 @@ def oversold_bounce_panel(kind: str = "positive"):
     return _build(close, helpers=helpers, volume_target=volume)
 
 
+# ---------------------------------------------------------------------------
+# S9 industry_momentum：行业动量 + 个股回踩（T21：行业分类）
+# ---------------------------------------------------------------------------
+
+IM_DAYS = 300
+
+
+def industry_momentum_panel(kind: str = "positive"):
+    """行业 0 = 目标股 + 4 只同行业股，行业 1 = 5 只弱势股（共 10 只、2 个行业）。
+
+    ``positive``：行业 0 强势，目标股强趋势后回踩 2.4%（未破 MA20）；
+    负样本：``weak_industry``（行业 0 被同行业拖垮）/ ``wide_pullback``（回踩破 MA20）/ ``low_rs``（同行业涨得更猛，RS 低）。
+    """
+    n = IM_DAYS
+    i = np.arange(n)
+    base = 10.0 * np.exp(0.002 * i)  # 240 天 +62%
+    # 最后 20 天加速上涨，再回踩 2.4%（仍在 MA20 之上、距 10 日高 ≥ 2%）
+    base[-20:] = base[-21] * np.linspace(1.0, 1.16, 20)
+    base[-4:] = base[-5] * np.array([0.997, 0.994, 0.988, 0.976])
+    target = base.copy()
+    steady = 10.0 * np.exp(0.002 * i)  # 同行业「温和上涨」的同一板块股
+    strong = 10.0 * np.exp(0.006 * i)  # 同行业「涨得更猛」的股票
+    weak = declining(n, 20.0, 12.0)  # 行业 1 的弱势股
+    helpers: list[np.ndarray] = []
+    if kind == "positive":
+        helpers = [steady.copy() for _ in range(4)] + [weak.copy() for _ in range(5)]
+    elif kind == "weak_industry":
+        crash = 10.0 * np.exp(0.002 * i)
+        crash[-20:] = crash[-21] * np.linspace(1.0, 0.80, 20)  # 同行业 20 天 −20%
+        helpers = [crash.copy() for _ in range(4)] + [steady.copy() for _ in range(5)]
+    elif kind == "wide_pullback":
+        target = base.copy()
+        target[-4:] = base[-5] * np.array([0.96, 0.93, 0.90, 0.88])  # 回踩 12% → 跌破 MA20
+        helpers = [steady.copy() for _ in range(4)] + [weak.copy() for _ in range(5)]
+    elif kind == "low_rs":
+        helpers = [strong.copy() for _ in range(4)] + [weak.copy() for _ in range(5)]
+    else:
+        assert kind == "positive"
+    industry = [0] * 5 + [1] * 5
+    return _build(target, helpers=helpers, industry=industry)
+
+
+# ---------------------------------------------------------------------------
+# S10 low_turn_trend：低换手趋势（T21：换手率）
+# ---------------------------------------------------------------------------
+
+LTT_DAYS = 300
+
+
+def low_turn_trend_panel(kind: str = "positive"):
+    """``positive``：上升趋势 + 20 日涨幅 5% + 换手率降到 120 日均值的一半；
+    负样本：``high_turn``（换手放大）/ ``no_trend``（没有上升趋势）/ ``low_ret20``（20 日涨幅不足）。
+    """
+    n = LTT_DAYS
+    i = np.arange(n)
+    close = 10.0 * np.exp(0.0025 * i)  # 20 日 +5.1%
+    turn = np.full(n, 2.0, dtype=np.float64)
+    if kind == "positive":
+        turn[-1] = 1.0
+    elif kind == "high_turn":
+        turn[-1] = 3.0
+    elif kind == "no_trend":
+        close = np.linspace(20.0, 10.0, n)
+        turn[-1] = 1.0
+    elif kind == "low_ret20":
+        close = 10.0 * np.exp(0.0025 * i)
+        close[-25:] = close[-26]  # 近 25 天横盘 → 20 日涨幅 0
+        turn[-1] = 1.0
+    else:
+        assert kind == "positive"
+    return _build(close, helpers=[declining(n, 30.0, 12.0) for _ in range(3)], turn_target=turn)
+
+
 def _t_of(panel) -> int:
     """信号日 = 面板长度 − 1 − TAIL（末尾补的 TAIL 根不影响信号日）。"""
     return int(len(panel.dates) - 1 - TAIL)
@@ -372,5 +453,7 @@ PANELS = {
     "zt_pullback": (zt_pullback_panel, _t_of),
     "panic_rebound": (panic_rebound_panel, _t_of),
     "oversold_bounce": (oversold_bounce_panel, _t_of),
+    "industry_momentum": (industry_momentum_panel, _t_of),
+    "low_turn_trend": (low_turn_trend_panel, _t_of),
 }
 
