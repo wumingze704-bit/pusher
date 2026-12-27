@@ -173,3 +173,23 @@ python main.py backtest --start 20211103 --end 20261226 --strategy vcp,box_break
 - 测试：新增 4 个用例（未通过不推、未验证不推、混合时只推通过并列出被跳过、摘要不受被拦截候选影响），离线 **720 passed**；
   既有 6 个 golden 文件全部保持逐字一致（单 VCP + 「通过」时仍走原版式）。
 - 恢复推送的办法：让某个策略重新通过 `python main.py strategy-validate <名称>`（状态变为 ✅ 或 🟡）；`STATUS.json` 由验证写，不要手工改。
+
+## 10. 新策略研究：S8 `oversold_bounce`（2026-12-26 晚）
+
+按"再设计一轮"的要求做一个**新设计**（不是调参），并走完整流程。**结论：失败，未通过。**
+
+- 方向：S1–S7 全是动量/突破族且全负，唯一样本内转正的是 `panic_rebound`（超跌反弹）；于是把反转逻辑下沉到个股层面：
+  **上升趋势 + 5 日急跌 + 缩量 → 次日再跌 2% 挂限价低吸（`dip_below`）**。
+- 代码：`strategies/oversold_bounce.py`（第 8 个注册策略，`key_params = DROP_MAX / VOL_RATIO_MAX / TREND_MA / TIME_STOP`）；
+  夹具 `tests/strategy_fixtures.py::oversold_bounce_panel`（1 正 + 3 负）；`test_strategies_common` 的 R6/R9/parity/check_plan
+  与 `test_strategies_s2_s7` 的正负样本测试全部通过（离线 **728 passed**）。设计里带 `ENTRY_MODE` 开关（`break_above` / `dip_below`），
+  `entry_type` 为随参数变化的属性。
+- 样本内迭代（只看 `[20211102, 20241205)`）：**12 个设计变体**（入场方式、跌幅 −8%/−10%/−12%、缩量 1.0/0.8、
+  收盘位置过滤、前日放量过滤、止盈 5%/12%、时间止损 5/10/15、保本 1.0/1.5/2.0）的信号级期望 R 全部为负（−0.14 ~ −0.20）；
+  `dip_below` 优于 `break_above`，筛得更严只减少样本不提高期望。明细见 `docs/STRATEGY-RESEARCH.md` §3。
+- §6.2 验证：`strategy-validate oversold_bounce` → **❌ 未通过（版本 1）**：样本内 12 笔 / −0.45，样本外 0 笔，最大回撤 8.6%，
+  敏感性「可能过拟合」。样本外 0 笔是因为信号级期望 −0.139R → 健康度规则长期触发 → 闸门几乎一直暂停。
+- 全区间回测：闸门开 11 笔 / −0.35 / 回撤 10.1%；关闸 773 笔 / −0.22 / PF 0.70 / 回撤 92.7%；
+  `--strategy all`（8 个策略）231 笔 / −0.26 / 回撤 53.4%。
+- 结论：仍 **✅0 / 🟡0 / ❌8**，`ACTIVE_STRATEGIES = ("vcp",)`，推送仍按 §6.2 过滤（没有可推送的策略）。
+  下一步建议（换标的 / 换数据 / 换执行）见 `docs/STRATEGY-RESEARCH.md` §6，需要项目所有者决定。

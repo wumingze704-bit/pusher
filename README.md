@@ -65,7 +65,7 @@ python -m venv .venv
 - 数据更新失败时**只发告警、不推送候选股**（硬规则），退出码 1。
 - 推送按验证状态过滤（STRATEGIES §6.2）：只有「通过 / 观察」的策略会给候选股（观察不给参考股数）；
   「未通过 / 未验证」的策略不推送，只在报告里列一行状态（`python main.py strategy-list` 查看）。
-  当前 7 个策略全部未通过，所以每日推送是「空仓观望 · 没有可推送的策略」+ 各策略状态 + 持仓提醒；
+  当前 8 个策略全部未通过，所以每日推送是「空仓观望 · 没有可推送的策略」+ 各策略状态 + 持仓提醒；
   某个策略重新通过 `strategy-validate` 后会自动恢复推送。
 
 ### 持仓提醒（T19）
@@ -125,11 +125,13 @@ python main.py backtest --start 20220101 --end 20251231 --robust --push
 
 ### 各策略的回测结果
 
-7 个策略（S1 VCP + S2–S7 替代策略）在真实库上的全区间回测结果见
+8 个策略（S1 VCP + S2–S7 替代策略 + S8 研究新增）在真实库上的全区间回测结果见
 [`docs/STRATEGY-BACKTEST.md`](docs/STRATEGY-BACKTEST.md)：每个策略一份「闸门开 / 关」对照
 （信号数、成交、胜率、期望 R、Profit Factor、最大回撤、费用、闸门天数）、2026-12-26 复核时修掉的 6 处缺陷，
-以及一轮 §6.3 调参（只调 `key_params`、只看样本内：`panic_rebound` 版本 2/3 让样本内从 −0.21 变成 +0.12，
-但样本外 −0.24 → 仍 ❌；其余 6 个策略没有合规调整，7 个策略仍 ✅0 / 🟡0 / ❌7）。
+一轮 §6.3 调参（只调 `key_params`、只看样本内：`panic_rebound` 版本 2/3 让样本内从 −0.21 变成 +0.12，
+但样本外 −0.24 → 仍 ❌），以及一次新策略设计 + 样本内迭代（S8 超跌反弹，见
+[`docs/STRATEGY-RESEARCH.md`](docs/STRATEGY-RESEARCH.md)：12 个设计变体期望全负 → 仍 ❌）。
+结论：8 个策略仍 ✅0 / 🟡0 / ❌8，`ACTIVE_STRATEGIES` 保持 `("vcp",)`，推送按 §6.2 只给「通过/观察」（目前没有）。
 
 ```bash
 python main.py backtest --start 20211103 --end 20261227 --strategy <名称>|all   # 加 --no-regime 为关闸对照

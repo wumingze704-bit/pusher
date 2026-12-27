@@ -40,9 +40,10 @@ def _positive(name: str):
 
 
 def test_registry_has_all_strategies_and_protocol_fields():
-    """注册表包含 VCP + 6 个替代策略，且都满足 Strategy 协议（§2.2）。"""
+    """注册表包含 VCP + 6 个替代策略 + S8（2026-12-26 研究新增），且都满足 Strategy 协议（§2.2）。"""
     assert set(STRATEGY_NAMES) == {
         "vcp", "fb_relay", "zt_pullback", "momentum_pullback", "box_breakout", "panic_rebound", "breakout20",
+        "oversold_bounce",
     }
     for name in STRATEGY_NAMES:
         strat = strategies.get_strategy(name)

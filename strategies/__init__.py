@@ -16,7 +16,7 @@ from typing import Any, Iterable
 import config
 from strategies import base
 from strategies.base import ExitSpec, Reject, Setup, Strategy
-from strategies import box_breakout, breakout20, fb_relay, momentum_pullback, panic_rebound, vcp, zt_pullback
+from strategies import box_breakout, breakout20, fb_relay, momentum_pullback, oversold_bounce, panic_rebound, vcp, zt_pullback
 
 # 注册顺序（也是「同时启用多个策略」时的默认顺序参考）
 STRATEGY_NAMES: tuple[str, ...] = (
@@ -27,6 +27,7 @@ STRATEGY_NAMES: tuple[str, ...] = (
     "box_breakout",
     "panic_rebound",
     "breakout20",
+    "oversold_bounce",
 )
 
 _CLASSES: dict[str, type] = {
@@ -37,6 +38,7 @@ _CLASSES: dict[str, type] = {
     "box_breakout": box_breakout.BoxBreakoutStrategy,
     "panic_rebound": panic_rebound.PanicReboundStrategy,
     "breakout20": breakout20.Breakout20Strategy,
+    "oversold_bounce": oversold_bounce.OversoldBounceStrategy,
 }
 
 _DEFAULT_PARAMS: dict[str, Any] = {
@@ -47,6 +49,7 @@ _DEFAULT_PARAMS: dict[str, Any] = {
     "box_breakout": box_breakout.PARAMS,
     "panic_rebound": panic_rebound.PARAMS,
     "breakout20": breakout20.PARAMS,
+    "oversold_bounce": oversold_bounce.PARAMS,
 }
 
 REGISTRY: dict[str, Strategy] = {name: _CLASSES[name](_DEFAULT_PARAMS[name]) for name in STRATEGY_NAMES}

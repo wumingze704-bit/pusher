@@ -1,0 +1,104 @@
+{
+  "strategy": "oversold_bounce",
+  "regime_on": true,
+  "start": 20211103,
+  "end": 20261227,
+  "exit_code": 0,
+  "seconds": 54.4,
+  "summary": {
+    "end": 20261225,
+    "signal_stats": {
+      "n": 6812,
+      "win_rate": 0.3137110980622431,
+      "expectancy_r": -0.15042619034842125,
+      "profit_factor": 0.7623178578489669
+    },
+    "total_pnl": -726.9980902053258,
+    "exit_reasons": {
+      "止损": 8,
+      "止盈": 2,
+      "时间止损": 1
+    },
+    "max_consec_losses": 9,
+    "annual_return": -0.007436856295807481,
+    "win_rate": 0.18181818181818182,
+    "total_fees": 162.69680355371432,
+    "n_trades": 11,
+    "exposure": 0.0128,
+    "final_equity": 19273.001909794675,
+    "payoff_ratio": 2.024183615210847,
+    "total_return": -0.03634990451026621,
+    "start": 20211103,
+    "n_signals": 13527,
+    "regime": {
+      "days": {
+        "正常": 17,
+        "减半": 28,
+        "暂停": 1205
+      },
+      "rules": {
+        "影子回撤": 1094,
+        "突破失败率": 828,
+        "宽度偏弱": 680,
+        "连续止损": 514,
+        "趋势破坏": 421,
+        "宽度极弱": 364,
+        "波动放大": 157,
+        "恐慌": 151
+      },
+      "n_rule_keys": 2031
+    },
+    "avg_loss_pct": -0.035602066980653324,
+    "avg_win_pct": 0.07206512064987756,
+    "max_drawdown": 0.10076180648480837,
+    "n_days": 1250,
+    "fee_to_pnl_ratio": 0.2237926147890759,
+    "skipped": {
+      "参考股数为0": 0,
+      "现金不足": 0,
+      "持仓已满": 105,
+      "闸门暂停": 13393
+    },
+    "skipped_total": 13498,
+    "avg_hold_days": 2.909090909090909,
+    "initial_capital": 20000.0,
+    "zero_share": {
+      "n_signals": 0,
+      "ratio_of_signals": 0.0,
+      "price_distribution": {
+        "n": 0,
+        "min": null,
+        "p25": null,
+        "median": null,
+        "p75": null,
+        "max": null
+      },
+      "shadow_stats": {
+        "n": 0,
+        "win_rate": 0.0,
+        "expectancy_r": 0.0,
+        "profit_factor": 0.0
+      },
+      "other_shadow_stats": {
+        "n": 6812,
+        "win_rate": 0.3137110980622431,
+        "expectancy_r": -0.15042619034842125,
+        "profit_factor": 0.7623178578489669
+      }
+    },
+    "n_signals_filled": 6812,
+    "profit_factor": 0.484669472571958,
+    "expectancy_r": -0.3493085436135457
+  },
+  "audit": {
+    "ok": true,
+    "keys": [
+      "checked_equity_days",
+      "checked_trades",
+      "ok",
+      "r6_dates",
+      "r6_sampled"
+    ]
+  },
+  "report_dir": "bt_20261227_175819"
+}

@@ -1,0 +1,96 @@
+{
+  "strategy": "oversold_bounce",
+  "regime_on": false,
+  "start": 20211103,
+  "end": 20261227,
+  "exit_code": 0,
+  "seconds": 18.1,
+  "summary": {
+    "end": 20261225,
+    "signal_stats": {
+      "n": 6812,
+      "win_rate": 0.3137110980622431,
+      "expectancy_r": -0.15042619034842125,
+      "profit_factor": 0.7623178578489669
+    },
+    "total_pnl": -18395.06706078937,
+    "exit_reasons": {
+      "止损": 455,
+      "止盈": 170,
+      "时间止损": 104,
+      "收盘破位": 44
+    },
+    "max_consec_losses": 17,
+    "annual_return": -0.39864287354447636,
+    "win_rate": 0.2807244501940492,
+    "total_fees": 9584.80779952578,
+    "n_trades": 773,
+    "exposure": 0.7792,
+    "final_equity": 1604.9329392106142,
+    "payoff_ratio": 1.5787349979523495,
+    "total_return": -0.9197533530394693,
+    "start": 20211103,
+    "n_signals": 13527,
+    "regime": {
+      "days": {
+        "正常": 1250,
+        "减半": 0,
+        "暂停": 0
+      },
+      "rules": {},
+      "n_rule_keys": 0
+    },
+    "avg_loss_pct": -0.03963763504889713,
+    "avg_win_pct": 0.06257732168775658,
+    "max_drawdown": 0.9268606222970894,
+    "n_days": 1250,
+    "fee_to_pnl_ratio": 0.5210531588632586,
+    "skipped": {
+      "参考股数为0": 29,
+      "现金不足": 381,
+      "持仓已满": 10342,
+      "闸门暂停": 0
+    },
+    "skipped_total": 10752,
+    "avg_hold_days": 2.6196636481241913,
+    "initial_capital": 20000.0,
+    "zero_share": {
+      "n_signals": 29,
+      "ratio_of_signals": 0.002143860427293561,
+      "price_distribution": {
+        "n": 29,
+        "min": 8.34,
+        "p25": 13.41,
+        "median": 16.56,
+        "p75": 25.8,
+        "max": 56.42
+      },
+      "shadow_stats": {
+        "n": 29,
+        "win_rate": 0.3103448275862069,
+        "expectancy_r": -0.20756298506422804,
+        "profit_factor": 0.67964757360486
+      },
+      "other_shadow_stats": {
+        "n": 6783,
+        "win_rate": 0.3137254901960784,
+        "expectancy_r": -0.15018190801807207,
+        "profit_factor": 0.7626797379504314
+      }
+    },
+    "n_signals_filled": 6812,
+    "profit_factor": 0.704707170408344,
+    "expectancy_r": -0.21837505910695307
+  },
+  "audit": {
+    "ok": true,
+    "keys": [
+      "checked_equity_days",
+      "checked_trades",
+      "ok",
+      "r6_dates",
+      "r6_sampled"
+    ]
+  },
+  "report_dir": "bt_20261227_175837"
+}

@@ -326,6 +326,39 @@ def panic_rebound_panel(kind: str = "positive"):
     return panel, names
 
 
+# ---------------------------------------------------------------------------
+# S8 oversold_bounce：上升趋势中的短期超跌反弹（2026-12-26 新增）
+# ---------------------------------------------------------------------------
+
+OB_DAYS = 270
+OB_DROP = np.array([0.975, 0.948, 0.921, 0.894, 0.875])  # 5 日累计 −12.5%
+
+
+def oversold_bounce_panel(kind: str = "positive"):
+    """``positive``：上升趋势中 5 日急跌 12.5% + 缩量；负样本：无上升趋势 / 跌得不够 / 没有缩量。"""
+    n = OB_DAYS
+    i = np.arange(n)
+    close = 8.0 * np.exp(0.003 * i)
+    volume = np.full(n, VOLUME, dtype=np.float64)
+    if kind == "positive":
+        close[-5:] = close[-6] * OB_DROP
+        volume[-1] = 0.5 * VOLUME
+    elif kind == "no_uptrend":
+        close = np.linspace(20.0, 13.0, n)
+        close[-5:] = close[-6] * OB_DROP
+        volume[-1] = 0.5 * VOLUME
+    elif kind == "shallow_drop":
+        close[-5:] = close[-6] * np.array([0.992, 0.985, 0.978, 0.970, 0.940])
+        volume[-1] = 0.5 * VOLUME
+    elif kind == "no_volume_shrink":
+        close[-5:] = close[-6] * OB_DROP
+        volume[-1] = 2.0 * VOLUME
+    else:
+        assert kind == "positive"
+    helpers = [declining(n, 30.0, 8.0) for _ in range(4)]
+    return _build(close, helpers=helpers, volume_target=volume)
+
+
 def _t_of(panel) -> int:
     """信号日 = 面板长度 − 1 − TAIL（末尾补的 TAIL 根不影响信号日）。"""
     return int(len(panel.dates) - 1 - TAIL)
@@ -338,5 +371,6 @@ PANELS = {
     "fb_relay": (fb_relay_panel, _t_of),
     "zt_pullback": (zt_pullback_panel, _t_of),
     "panic_rebound": (panic_rebound_panel, _t_of),
+    "oversold_bounce": (oversold_bounce_panel, _t_of),
 }
 

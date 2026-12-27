@@ -247,5 +247,40 @@
       "random_pct": 100.0,
       "sensitivity_flag": false
     }
+  },
+  "oversold_bounce": {
+    "status": "未通过",
+    "validated_at": 20261227,
+    "versions_tested": 1,
+    "params": {
+      "DROP_MAX": -0.12,
+      "VOL_RATIO_MAX": 0.8,
+      "TREND_MA": 120,
+      "TIME_STOP": 5
+    },
+    "oos_start": 20241205,
+    "oos": {
+      "n_trades": 0,
+      "win_rate": 0.0,
+      "expectancy_r": 0.0,
+      "profit_factor": 0.0,
+      "expectancy_r_fee2": 0.0,
+      "max_drawdown": 0.08622172362566205
+    },
+    "metrics": {
+      "is_n": 12,
+      "is_expectancy": -0.44571427139993475,
+      "is_profit_factor": 0.344330849210119,
+      "oos_n": 0,
+      "oos_expectancy": 0.0,
+      "oos_profit_factor": 0.0,
+      "oos_pf": 0.0,
+      "oos_expectancy_fee2": 0.0,
+      "oos_profit_factor_fee2": 0.0,
+      "max_drawdown": 0.08622172362566205,
+      "total_return": -0.06262168701611859,
+      "random_pct": 100.0,
+      "sensitivity_flag": true
+    }
   }
 }

@@ -367,7 +367,12 @@ T09–T15 不依赖真实数据，可以和 T02–T08 并行开发。T04 需要 
   - 2026-12-26 推送过滤落地（规则 A）：`notifier.pushable_sections` / `format_daily` 按 `STATUS.json` 执行 §6.2——
     只有「通过 / 观察」的策略输出候选股，「未通过 / 未验证」的策略不输出候选股（只在报告里列一行状态，或整份日报为
     「空仓观望 · 没有可推送的策略」），影子交易照常算；`main.scan_digest` 不计被拦截策略的候选股（避免无意义的更正推送）。
-    当前 7 个策略全部未通过 → 每日推送不再给候选股与参考股数（新增 4 个测试；离线 720 passed）
+    当前 8 个策略全部未通过 → 每日推送不再给候选股与参考股数（新增 4 个测试；离线 720 → 728 passed）
+  - 2026-12-26 新策略研究（D）：新增第 8 个策略 **S8 `oversold_bounce`（上升趋势中的短期超跌反弹，`dip_below` 入场）**
+    —— `strategies/oversold_bounce.py`、夹具 `tests/strategy_fixtures.py::oversold_bounce_panel`（1 正 + 3 负）、
+    §3.2 通用测试全部通过（离线 728 passed）；样本内 12 个设计变体期望 R 全为负 → `strategy-validate` 判
+    **❌ 未通过（版本 1，样本内 12 笔 / −0.45、样本外 0 笔）**；过程与结论见 `docs/STRATEGY-RESEARCH.md`，
+    规则见 `docs/STRATEGIES.md` §5 S8。仍 **✅0 / 🟡0 / ❌8**，`ACTIVE_STRATEGIES` 不变
 - **依赖**：T12、T13、T14（建议在系统测试通过之后）
 - **输入**：`docs/STRATEGIES.md`（全文）
 - **说明**：把策略改为可切换的插件，在 VCP 之外实现 6 个替代策略，接入回测、风险闸门、扫描和推送，按统一标准验证每个策略的状态（通过 / 观察 / 未通过）。
