@@ -317,5 +317,40 @@
       "random_pct": 100.0,
       "sensitivity_flag": true
     }
+  },
+  "low_turn_trend": {
+    "status": "未通过",
+    "validated_at": 20261228,
+    "versions_tested": 1,
+    "params": {
+      "TURN_WINDOW": 120,
+      "TURN_RATIO_MAX": 0.8,
+      "TREND_MA": 120,
+      "RET20_MIN": 0.05
+    },
+    "oos_start": 20241205,
+    "oos": {
+      "n_trades": 16,
+      "win_rate": 0.1875,
+      "expectancy_r": -0.02104877987242012,
+      "profit_factor": 0.649782375327532,
+      "expectancy_r_fee2": 0.0,
+      "max_drawdown": 0.10049506971504252
+    },
+    "metrics": {
+      "is_n": 16,
+      "is_expectancy": -0.1528007990401151,
+      "is_profit_factor": 0.8666747899369357,
+      "oos_n": 16,
+      "oos_expectancy": -0.02104877987242012,
+      "oos_profit_factor": 0.649782375327532,
+      "oos_pf": 0.649782375327532,
+      "oos_expectancy_fee2": 0.0,
+      "oos_profit_factor_fee2": 0.0,
+      "max_drawdown": 0.10049506971504252,
+      "total_return": -0.021127540215089335,
+      "random_pct": 100.0,
+      "sensitivity_flag": true
+    }
   }
 }

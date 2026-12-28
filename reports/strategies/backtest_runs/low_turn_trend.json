@@ -1,0 +1,104 @@
+{
+  "strategy": "low_turn_trend",
+  "regime_on": true,
+  "start": 20211103,
+  "end": 20261227,
+  "exit_code": 0,
+  "seconds": 3649.4,
+  "summary": {
+    "start": 20211103,
+    "end": 20261225,
+    "n_days": 1250,
+    "n_signals": 33763,
+    "n_signals_filled": 12365,
+    "n_trades": 37,
+    "win_rate": 0.13513513513513514,
+    "expectancy_r": -0.34858447258148134,
+    "profit_factor": 0.44947795051769635,
+    "payoff_ratio": 2.389646933316364,
+    "avg_win_pct": 0.11295856994748474,
+    "avg_loss_pct": -0.04726998301406822,
+    "total_return": -0.1142904490906772,
+    "annual_return": -0.024170525396075337,
+    "max_drawdown": 0.15692481288006555,
+    "avg_hold_days": 7.378378378378378,
+    "exposure": 0.092,
+    "max_consec_losses": 14,
+    "total_fees": 445.9648959491909,
+    "total_pnl": -2285.808981813539,
+    "fee_to_pnl_ratio": 0.1951015590092601,
+    "final_equity": 17714.191018186455,
+    "initial_capital": 20000.0,
+    "exit_reasons": {
+      "跌破MA20": 20,
+      "止损": 15,
+      "跌破MA10": 2
+    },
+    "skipped": {
+      "参考股数为0": 20,
+      "现金不足": 1,
+      "持仓已满": 2925,
+      "闸门暂停": 30516
+    },
+    "skipped_total": 33462,
+    "signal_stats": {
+      "n": 12365,
+      "win_rate": 0.21665992721391023,
+      "expectancy_r": -0.08105363960753663,
+      "profit_factor": 0.8365352142424477
+    },
+    "zero_share": {
+      "n_signals": 20,
+      "ratio_of_signals": 0.0005923644225927791,
+      "price_distribution": {
+        "n": 20,
+        "min": 30.5,
+        "p25": 38.4625,
+        "median": 55.335,
+        "p75": 73.7,
+        "max": 113.93
+      },
+      "shadow_stats": {
+        "n": 20,
+        "win_rate": 0.2,
+        "expectancy_r": -0.21462987915439352,
+        "profit_factor": 0.6593627901057221
+      },
+      "other_shadow_stats": {
+        "n": 12345,
+        "win_rate": 0.21668691778047794,
+        "expectancy_r": -0.08083723419717316,
+        "profit_factor": 0.8369001154752153
+      }
+    },
+    "regime": {
+      "days": {
+        "正常": 67,
+        "减半": 55,
+        "暂停": 1128
+      },
+      "rules": {
+        "影子回撤": 963,
+        "宽度偏弱": 680,
+        "趋势破坏": 421,
+        "宽度极弱": 364,
+        "波动放大": 157,
+        "恐慌": 151,
+        "连续止损": 125,
+        "突破失败率": 103
+      },
+      "n_rule_keys": 1090
+    }
+  },
+  "audit": {
+    "ok": true,
+    "keys": [
+      "checked_equity_days",
+      "checked_trades",
+      "ok",
+      "r6_dates",
+      "r6_sampled"
+    ]
+  },
+  "report_dir": ""
+}

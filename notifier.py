@@ -714,6 +714,8 @@ def format_daily(rep, res) -> tuple[str, str]:
     多策略或出现「观察」状态时按策略分节（STRATEGIES §2.6）。
     §6.2：只有「通过 / 观察」的策略会推送候选股；未通过（或未验证）的策略不推送、只算影子交易。
     """
+    if getattr(res, "rotation", None) is not None:
+        return _format_rotation_daily(rep, res)
     sections = list(getattr(res, "sections", None) or [])
     if sections:
         pushable, blocked = pushable_sections(sections)
@@ -729,6 +731,100 @@ def format_daily(rep, res) -> tuple[str, str]:
             return _format_daily_sections(rep, res, pushable, blocked)
         return _format_legacy_vcp(rep, res)
     return _format_legacy_vcp(rep, res)
+
+
+ROTATION_OBSERVE_NOTE = "观察：参数来自 2022-10 至 2026-12 的回测，还没有在更长的历史上验证，仓位请自行决定"
+ROTATION_DISCIPLINE = (
+    "> 全部委托在集合竞价（9:15–9:25）挂限价单：买入开盘价高于限价就不买；"
+    "卖出开盘价低于限价当天不卖，次日继续挂。实际成交与推算不同时，用 `python main.py rotation-book` 修正账本。"
+    "仅供参考，不构成投资建议。"
+)
+
+
+def _stock_label(code: int, names: dict) -> str:
+    """'600000 浦发银行'（没有名称时只写代码）。"""
+    name = str(names.get(int(code), "") or "").strip()
+    return f"{int(code):06d} {name}" if name else f"{int(code):06d}"
+
+
+def _rotation_order_lines(rot) -> list[str]:
+    """明日卖出 / 明日买入清单。"""
+    names, notes, inds = rot.names, rot.ex_notes, rot.industries
+    lines = ["### 明日卖出（集合竞价限价卖出全部）", ""]
+    for o in rot.orders.sells:
+        tag = "（上次未成交，重挂）" if o.retry else ""
+        lines.append(f"- **{_stock_label(o.code, names)}** · {o.shares:,} 股 · 限价 **{o.limit:.2f}** · {o.reason}{tag}")
+        if notes.get(int(o.code)):
+            lines.append(f"  - ⚠ 次日除权：{notes[int(o.code)]}（限价请按除权后的昨收 × 0.97 重算）")
+    if not rot.orders.sells:
+        lines.append("- 无")
+    lines += ["", "### 明日买入（集合竞价限价买入）", ""]
+    for o in rot.orders.buys:
+        ind = str(inds.get(int(o.code), "") or "").strip()
+        tail = f" · {ind}" if ind else ""
+        lines.append(f"- **{_stock_label(o.code, names)}** · {o.shares:,} 股 · 限价 **{o.limit:.2f}** · 总分前 {max((1 - o.pct) * 100, 0.01):.1f}%{tail}")
+        if notes.get(int(o.code)):
+            lines.append(f"  - ⚠ 次日除权：{notes[int(o.code)]}（限价请按除权后的昨收 × 1.02 重算）")
+    if not rot.orders.buys:
+        lines.append("- 无")
+    return lines
+
+
+def _rotation_fill_lines(rot) -> list[str]:
+    """今天结算的委托（按回测成交规则推算）。"""
+    if not rot.fills:
+        return []
+    lines = ["", f"### 今日结算（{_fmt_day(rot.settled_date)} 开盘，按回测规则推算）", ""]
+    for f in rot.fills:
+        side = "买入" if f.side == "buy" else "卖出"
+        label = _stock_label(f.code, rot.names)
+        if f.filled:
+            extra = f" · 盈亏 {_money(f.pnl)} 元" if f.side == "sell" else ""
+            lines.append(f"- {side} {label} {f.shares:,} 股 @{f.price:.3f}（成交）{extra}")
+        else:
+            why = f.reason if f.reason == "现金不足" else (f"开盘 {f.open:.2f}，限价 {f.limit:.2f}" if f.open > 0 else "停牌")
+            lines.append(f"- {side} {label} 未成交（{why}）")
+    return lines
+
+
+def _rotation_holding_lines(rot, slots: int) -> list[str]:
+    """持仓与账户。"""
+    lines = ["", f"### 持仓（{len(rot.holdings)}/{slots}）", ""]
+    for row in rot.holdings:
+        label = _stock_label(row["code"], rot.names)
+        close = _as_float(row.get("last_close"))
+        pct = _as_float(row.get("pct"))
+        bits = [f"{row['shares']:,} 股", f"成本 {row['entry_price']:.2f}", f"{_fmt_day(row['entry_date'])} 买入",
+                f"持有 {row['held_days']} 天" if row["held_days"] < 10**5 else "持有很久"]
+        if close is not None:
+            bits.append(f"现价 {close:.2f}（{row['pnl_pct'] * 100:+.1f}%）")
+        if pct is not None:
+            bits.append(f"总分前 {max((1 - pct) * 100, 0.01):.1f}%")
+        lines.append(f"- {label} · " + " · ".join(bits))
+    if not rot.holdings:
+        lines.append("- 空仓")
+    cash = float(rot.book.cash)
+    lines += ["", "### 账户（按账本推算）", "",
+              f"- 现金 {_money(cash)} 元 · 持仓市值 {_money(rot.equity - cash)} 元 · 合计 {_money(rot.equity)} 元"]
+    lines += [f"- ⚠ {w}" for w in rot.warnings]
+    return lines
+
+
+def _format_rotation_daily(rep, res) -> tuple[str, str]:
+    """短线轮动的每日报告：明日卖出 / 明日买入 / 今日结算 / 持仓 / 账户。"""
+    rot = res.rotation
+    date = int(getattr(res, "date", 0) or getattr(rep, "date", 0) or rot.date)
+    next_text = f"（适用于 {_fmt_mmdd(rot.next_date)}）" if rot.next_date else ""
+    n_stocks = int(getattr(rep, "n_stocks", 0) or 0)
+    ex_events = list(getattr(rep, "ex_events", None) or [])
+    stats = f"数据源 {_source_text(getattr(rep, 'source', ''))} · 更新 {n_stocks:,} 只 · 今日除权 {len(ex_events)} 只"
+    lines = [f"## 短线轮动 · {_fmt_day(date)}{next_text}", "", f"> {ROTATION_OBSERVE_NOTE}", "", stats, ""]
+    lines += _rotation_order_lines(rot)
+    lines += _rotation_fill_lines(rot)
+    lines += _rotation_holding_lines(rot, int(config.ROTATION.SLOTS))
+    lines.append("")
+    summary = _short_summary(f"轮动 {_fmt_mmdd(date)} 卖{len(rot.orders.sells)}买{len(rot.orders.buys)}")
+    return summary, _assemble(lines, [], [*_holdings_tail(res), ROTATION_DISCIPLINE])
 
 
 HOLDINGS_TITLE = "### 持仓（holdings.csv）"

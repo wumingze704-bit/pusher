@@ -21,9 +21,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import numpy as np
+
 import config
 import data_manager as dm
 import notifier as nt
+import rotation
+import rotation_bt
 import strategies
 import vcp_engine as ve
 from strategies import validation as sv
@@ -179,6 +183,9 @@ def scan_digest(res) -> str:
                 f"{int(cand.code)}:{int(round(float(plan.trigger) * 100))}:{int(round(float(plan.buy_limit) * 100))}"
                 f":{int(round(float(plan.stop) * 100))}:{int(plan.ref_shares)}"
             )
+    rot = getattr(res, "rotation", None)
+    if rot is not None:  # 短线轮动：明日委托计入摘要（没有轮动结果时摘要与原来完全相同）
+        parts.append("rotation:" + rotation.orders_digest(rot.orders))
     regime = getattr(res, "regime", None)
     head = f"{int(getattr(res, 'date', 0) or 0)}:{(float(getattr(regime, 'mult', 1.0)) if regime else 1.0):.2f}"
     return hashlib.sha256((head + "|" + ";".join(parts)).encode("utf-8")).hexdigest()[:16]
@@ -260,7 +267,41 @@ def run_scan(today: int):
     except Exception as exc:  # noqa: BLE001 - 除权检查失败不阻塞推送
         logger.exception("次日除权检查失败：%s", exc)
         res = replace(res, next_date=next_day)
-    return _attach_holdings(res, panel, next_day)
+    res = _attach_holdings(res, panel, next_day)
+    if bool(config.ROTATION_ENABLED):
+        res = replace(res, rotation=_run_rotation(panel, int(today), next_day))
+    return res
+
+
+def _run_rotation(panel, today: int, next_day: int):
+    """短线轮动：结算到期委托 + 收盘决策（不写账本；推送成功后由 ``_commit_rotation`` 写）。
+
+    出错时抛异常（由 daily / catchup 统一告警、不推送），避免推送一份缺了轮动清单的日报。
+    """
+    industry = dm.industry_ids(panel.codes)
+    if industry is None:
+        logger.warning("没有行业分类文件（data/industry.parquet），短线轮动本次不做行业上限")
+    result = rotation.run_daily(
+        panel, int(today), int(next_day), industry=industry, names=load_names(), industries=dm.industry_names()
+    )
+    codes = sorted({int(o.code) for o in result.orders.sells} | {int(o.code) for o in result.orders.buys})
+    if codes and int(next_day) > 0:
+        try:
+            notes = dm.next_day_ex_notes(codes, int(next_day))
+        except Exception as exc:  # noqa: BLE001 - 除权查询失败只提示
+            logger.warning("轮动委托的次日除权检查失败：%s", str(exc)[:160])
+            notes = {code: "未能确认明日是否除权，请在 App 中核对" for code in codes}
+        result = replace(result, ex_notes=dict(notes or {}))
+    return result
+
+
+def _commit_rotation(res) -> None:
+    """推送成功后写回轮动账本（同一天重复写入结果相同）。"""
+    rot = getattr(res, "rotation", None)
+    if rot is None:
+        return
+    path = rotation.commit(rot)
+    logger.info("轮动账本已更新：%s（明日卖出 %d 只、买入 %d 只）", path.name, len(rot.orders.sells), len(rot.orders.buys))
 
 
 def _record_push(today: int, digest: str) -> None:
@@ -335,6 +376,7 @@ def cmd_daily(args) -> int:
         if not nt.send_daily(rep, res):
             return EXIT_ERROR
         _record_push(today, scan_digest(res))
+        _commit_rotation(res)
         return EXIT_OK
     except Exception as exc:  # noqa: BLE001 - 全局异常告警
         if _assumed_holiday(cal, today, stage, exc):
@@ -372,6 +414,7 @@ def cmd_catchup(args) -> int:
             if not nt.send_daily(rep, res):
                 return EXIT_ERROR
             _record_push(today, scan_digest(res))
+            _commit_rotation(res)
         elif int(state.get("last_push_date") or 0) != today:
             stage = "scan"
             res = run_scan(today)
@@ -380,6 +423,7 @@ def cmd_catchup(args) -> int:
             if not nt.send_daily(rep, res):
                 return EXIT_ERROR
             _record_push(today, scan_digest(res))
+            _commit_rotation(res)
         stage = "check"
         if not dm.bs_wait_ready(today):
             logger.warning(
@@ -394,6 +438,7 @@ def cmd_catchup(args) -> int:
                 reason = "每日抽检发现数据不一致，已用 BaoStock 重拉当天数据并重新扫描"
                 nt.send_correction(rep, fresh, reason)
                 _record_push(today, digest)
+                _commit_rotation(fresh)
             else:
                 logger.info("抽检发现系统性问题，但重新扫描后结果未变化，不发送更正推送")
         return EXIT_OK
@@ -717,6 +762,115 @@ def cmd_strategy_validate(args) -> int:
         return EXIT_ERROR
 
 
+def _rotation_summary_md(stats: dict, audit: dict, random_stats: list[float]) -> str:
+    """轮动回测摘要（CLI 输出与 summary.md）。"""
+    pct = lambda v: "-" if v is None or not np.isfinite(v) else f"{v * 100:.1f}%"  # noqa: E731
+    lines = [
+        f"# 短线轮动回测 {stats['start']}–{stats['end']}",
+        "",
+        f"- 本金 {stats['capital']:,.0f} 元 → 期末 {stats['final']:,.0f} 元",
+        f"- 年化：全段 {pct(stats['annual'])} · 样本内 {pct(stats['annual_is'])} · 样本外 {pct(stats['annual_oos'])}",
+        f"- 最大回撤 {pct(stats['max_drawdown'])}；股票池等权：年化 {pct(stats.get('bench_annual'))}、最大回撤 {pct(stats.get('bench_max_drawdown'))}",
+        f"- 成交：买入 {stats['buys']} 笔、卖出 {stats['sells']} 笔，每周 {stats['trades_per_week']:.2f} 笔；"
+        f"买单未成交 {stats['buy_unfilled']} 次、卖单未成交（次日重挂）{stats['sell_unfilled']} 次",
+        f"- 胜率 {pct(stats['win_rate'])} · 最赚 10 笔占已平仓盈亏 {pct(stats.get('top10_pnl_share'))} · 总费用 {stats['fees']:,.0f} 元 · 期末持仓 {stats['open_positions']} 只",
+        "- 分年度：" + "  ".join(f"{y}: {v * 100:+.1f}%" for y, v in stats["yearly"].items()),
+        f"- 逐笔审计：通过（复核 {audit['checked']} 条委托）",
+    ]
+    if random_stats:
+        arr = np.asarray(random_stats)
+        rank = float(np.mean(arr < stats["annual"]) * 100)
+        lines.append(
+            f"- 随机对照（{arr.size} 个种子，随机选股、持有满 {config.ROTATION.RANDOM_HOLD_DAYS} 天卖出）："
+            f"年化中位 {np.median(arr) * 100:.1f}%，最好 {arr.max() * 100:.1f}%，最差 {arr.min() * 100:.1f}%；策略位于第 {rank:.0f} 百分位"
+        )
+    return "\n".join(lines)
+
+
+def cmd_rotation_backtest(args) -> int:
+    """短线轮动回测：``rotation_bt.backtest`` + 逐笔审计 + 股票池基准 +（可选）随机对照，报告写入 reports/。"""
+    try:
+        panel = dm.load_panel(n_bars=int(config.STRATEGY.RETENTION_BARS))
+        industry = dm.industry_ids(panel.codes)
+        feat = rotation.compute_features(panel)
+        start = int(args.start or config.ROTATION.BT_START)
+        res = rotation_bt.backtest(panel, start=start, end=args.end, industry=industry, feat=feat)
+        audit = rotation_bt.audit(res, panel)
+        bench = rotation_bt.benchmark(panel, feat, res.start, res.end)
+        stats = rotation_bt.summary(res, bench=bench)
+        randoms = [
+            rotation_bt.annualized(
+                rotation_bt.backtest(panel, start=start, end=args.end, industry=industry, feat=feat, seed=seed).equity
+            )
+            for seed in range(int(args.seeds or 0))
+        ]
+        md = _rotation_summary_md(stats, audit, randoms)
+        out_dir = Path(config.PATHS.report_dir) / f"rotation_bt_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        rotation_bt.trades_frame(res, load_names()).to_csv(out_dir / "trades.csv", index=False, encoding="utf-8-sig")
+        res.equity.rename("equity").to_frame().join(bench.rename("bench")).to_csv(out_dir / "equity.csv", encoding="utf-8")
+        (out_dir / "summary.json").write_text(
+            json.dumps({**stats, "random_annual": randoms, "audit": audit}, ensure_ascii=False, indent=2, default=_json_default),
+            encoding="utf-8",
+        )
+        (out_dir / "summary.md").write_text(md + "\n", encoding="utf-8")
+        print(md)  # CLI 最终输出
+        print(f"\n报告目录：{out_dir}")
+        return EXIT_OK
+    except Exception as exc:  # noqa: BLE001 - CLI 统一出口
+        logger.exception("rotation-backtest 失败")
+        print(f"rotation-backtest 失败：{exc}")
+        return EXIT_ERROR
+
+
+def _book_text(book) -> str:
+    """账本的文字版（rotation-book show）。"""
+    names = load_names()
+    lines = [f"现金 {book.cash:,.2f} 元 · 持仓 {len(book.positions)} 只 · 已结算到 {book.settled_through or '-'} · 更新于 {book.updated or '-'}"]
+    for p in book.positions:
+        tail = f" · 待卖（{p.sell_reason}）" if p.sell_reason else ""
+        lines.append(f"  {p.code:06d} {names.get(p.code, '')} {p.shares} 股 @{p.entry_price:.3f} 买入日 {p.entry_date} G={p.entry_g:.6f}{tail}")
+    if book.pending is not None:
+        lines.append(f"待执行委托（{book.pending.signal_date} 收盘生成，{book.pending.for_date} 开盘执行）：")
+        lines += [f"  卖 {o.code:06d} {o.shares} 股 限价 {o.limit:.2f}（{o.reason}）" for o in book.pending.sells]
+        lines += [f"  买 {o.code:06d} {o.shares} 股 限价 {o.limit:.2f}" for o in book.pending.buys]
+    return "\n".join(lines)
+
+
+def cmd_rotation_book(args) -> int:
+    """查看 / 手工修正轮动账本（实际成交与推送推算不一致时用）。"""
+    try:
+        book = rotation.load_book()
+        action = str(args.action)
+        if action == "show":
+            print(_book_text(book))
+            return EXIT_OK
+        needed = {"set-cash": ("cash",), "add": ("code", "shares", "price", "date"), "remove": ("code",)}
+        missing = [f"--{name}" for name in needed.get(action, ()) if getattr(args, name, None) is None]
+        if missing:
+            print(f"rotation-book {action} 缺少参数：{' '.join(missing)}")
+            return EXIT_ERROR
+        if action == "set-cash":
+            book = rotation.set_cash(book, float(args.cash))
+        elif action == "add":
+            panel = dm.load_panel(n_bars=int(config.STRATEGY.LIVE_LOAD_BARS))
+            book = rotation.add_position(book, int(args.code), int(args.shares), float(args.price), int(args.date), panel)
+        elif action == "remove":
+            book = rotation.remove_position(book, int(args.code))
+        elif action == "clear-pending":
+            book = rotation.clear_pending(book)
+        else:
+            print(f"未知操作：{action}")
+            return EXIT_ERROR
+        rotation.save_book(book)
+        print(_book_text(book))
+        return EXIT_OK
+    except Exception as exc:  # noqa: BLE001 - CLI 统一出口
+        logger.exception("rotation-book 失败")
+        print(f"rotation-book 失败：{exc}")
+        return EXIT_ERROR
+
+
 def build_parser() -> argparse.ArgumentParser:
     """构建 CLI 解析器（§6.1）。"""
     parser = argparse.ArgumentParser(prog="main.py", description="A 股主板 VCP 收盘选股 + 条件单推送系统")
@@ -765,6 +919,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_notify = sub.add_parser("notify-test", help="发送测试消息")
     p_notify.set_defaults(func=cmd_notify_test)
+
+    p_rbt = sub.add_parser("rotation-backtest", help="短线轮动回测（含逐笔审计、股票池基准、随机对照）")
+    p_rbt.add_argument("--start", type=int, default=None, help="起始日期 yyyymmdd（缺省 = ROTATION.BT_START）")
+    p_rbt.add_argument("--end", type=int, default=None, help="结束日期 yyyymmdd（含，缺省 = 最新交易日）")
+    p_rbt.add_argument("--seeds", type=int, default=0, help="随机对照的种子数（0 = 不跑）")
+    p_rbt.set_defaults(func=cmd_rotation_backtest)
+
+    p_book = sub.add_parser("rotation-book", help="查看 / 手工修正短线轮动账本（data/rotation_book.json）")
+    p_book.add_argument("action", choices=["show", "set-cash", "add", "remove", "clear-pending"])
+    p_book.add_argument("--cash", type=float, default=None, help="set-cash：现金（元）")
+    p_book.add_argument("--code", type=int, default=None, help="add / remove：6 位代码")
+    p_book.add_argument("--shares", type=int, default=None, help="add：股数（100 的倍数）")
+    p_book.add_argument("--price", type=float, default=None, help="add：实际成交价（元）")
+    p_book.add_argument("--date", type=int, default=None, help="add：买入日 yyyymmdd")
+    p_book.set_defaults(func=cmd_rotation_book)
     return parser
 
 

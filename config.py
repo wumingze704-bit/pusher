@@ -68,6 +68,8 @@ STRATEGY_PARAMS: dict[str, dict] = {
     "panic_rebound": {"DROP_MAX": -0.10, "TIME_STOP": 6},
 }  # 按策略名覆盖参数，只允许 §6.3 规定的调整（key_params）
 SHADOW_ALL_STRATEGIES: bool = True  # 每天为全部已注册策略计算影子交易，用于每周的策略体检
+# 短线轮动（rotation.py）：开启后每日推送改为「明日卖出 / 明日买入」清单，参数见 RotationParams
+ROTATION_ENABLED: bool = True
 
 _HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
@@ -231,6 +233,44 @@ class BacktestParams:
 
 
 @dataclass(frozen=True)
+class RotationParams:
+    """短线轮动（``rotation.py``）参数：每天收盘后决策，次日集合竞价限价成交。
+
+    打分 = 三个因子在股票池内的百分位等权平均后再取百分位：
+    低 MAX（20 日最大单日涨幅小）、非流动性（|日收益| / 成交额 的 20 日均值大）、
+    距 60 日高点远（复权收盘 / 60 日最高复权收盘 小）。
+    费用沿用 ``BacktestParams``（佣金、最低佣金、印花税、过户费）。
+    """
+
+    CAPITAL: float = 100000.0  # 账本首次创建时的初始现金（之后以 data/rotation_book.json 为准）
+    SLOTS: int = 6  # 同时持仓数
+    TOP_PCT: float = 0.02  # 买入候选：总分百分位 ≥ 1 − TOP_PCT
+    KEEP_PCT: float = 0.70  # 任意一天总分百分位 < KEEP_PCT → 卖出
+    HOLD_MIN_DAYS: int = 3  # 持有满 N 天（买入当天算第 1 天）后，跌出前 TOP_PCT 就卖出
+    STOP_RATIO: float = 0.85  # 复权收盘 / 复权买入价 ≤ STOP_RATIO → 卖出
+    PRICE_MIN: float = 3.0  # 买入时收盘价下限（元）
+    PRICE_MAX: float = 100.0  # 买入时收盘价上限（元）
+    CHASE_MAX: float = 0.05  # 信号日涨幅 > CHASE_MAX 的不买
+    MAX_BUYS_PER_DAY: int = 2  # 每天最多新买几只
+    INDUSTRY_CAP: int = 2  # 同一行业最多持有几只（未知行业不限）
+    BUY_LIMIT_MULT: float = 1.02  # 买入限价 = floor_tick(昨收 × 1.02)，且不超过涨停价
+    SELL_LIMIT_MULT: float = 0.97  # 卖出限价 = floor_tick(昨收 × 0.97)；开盘价低于它当天不成交，次日重挂
+    COOLDOWN_DAYS: int = 3  # 卖出决策后 N 个交易日内不再买回同一只
+    MIN_LISTED_BARS: int = 250  # 股票池：上市满 N 个交易日
+    MIN_AVG_AMOUNT: float = 5e7  # 股票池：20 日平均成交额下限（元，只算有交易的日子）
+    AMOUNT_WINDOW: int = 20
+    MAX_WINDOW: int = 20  # 低 MAX 因子窗口
+    ILLIQ_WINDOW: int = 20  # 非流动性因子窗口
+    MIN_VALID_BARS: int = 15  # 上面三个窗口内至少有几天有交易
+    DRAWDOWN_WINDOW: int = 60  # 距高点因子窗口
+    PRICE_MIN_UNIVERSE: float = 3.0  # 股票池：收盘价下限（元）
+    OPEN_SLIPPAGE: float = 0.001  # 集合竞价成交价 = 开盘价 × (1 ± 滑点)
+    RANDOM_HOLD_DAYS: int = 8  # 随机对照：持有满 N 天卖出
+    BT_START: int = 20221028  # 回测默认起点（研究时的起点）
+    OOS_START: int = 20241205  # 样本外起点（与 reports/strategies/SPLIT.json 一致）
+
+
+@dataclass(frozen=True)
 class Paths:
     """全部数据、日志和报告路径（§2.2 / §8）。"""
 
@@ -247,6 +287,7 @@ class Paths:
     holdings_file: Path = Path("data/holdings.csv")  # T19：使用者手动维护的持仓表
     extras_file: Path = Path("data/extras.parquet")  # T21：换手率 / 估值（BaoStock 日线回填）
     industry_file: Path = Path("data/industry.parquet")  # T21：行业分类（当前快照）
+    rotation_book_file: Path = Path("data/rotation_book.json")  # 短线轮动的账本（持仓 / 现金 / 待执行委托）
 
     @classmethod
     def under(cls, root: Path | str) -> "Paths":
@@ -267,6 +308,7 @@ class Paths:
             holdings_file=data_dir / "holdings.csv",
             extras_file=data_dir / "extras.parquet",
             industry_file=data_dir / "industry.parquet",
+            rotation_book_file=data_dir / "rotation_book.json",
         )
 
     @property
@@ -278,6 +320,7 @@ class Paths:
 STRATEGY = StrategyParams()
 RISK = RiskParams()
 BACKTEST = BacktestParams()
+ROTATION = RotationParams()
 PATHS = Paths.under(ROOT)
 
 
@@ -649,6 +692,34 @@ def _validate_strategies() -> None:
     _require(isinstance(SHADOW_ALL_STRATEGIES, bool), "SHADOW_ALL_STRATEGIES 必须是 bool")
 
 
+def _validate_rotation(rp: RotationParams) -> None:
+    """校验短线轮动参数（RotationParams）。"""
+    _require(isinstance(ROTATION_ENABLED, bool), "ROTATION_ENABLED 必须是 bool")
+    _require(rp.CAPITAL > 0, f"ROTATION.CAPITAL 必须 > 0：{rp.CAPITAL}")
+    for name in ("SLOTS", "HOLD_MIN_DAYS", "MAX_BUYS_PER_DAY", "INDUSTRY_CAP", "MIN_LISTED_BARS",
+                 "AMOUNT_WINDOW", "MAX_WINDOW", "ILLIQ_WINDOW", "MIN_VALID_BARS", "DRAWDOWN_WINDOW",
+                 "RANDOM_HOLD_DAYS"):
+        value = getattr(rp, name)
+        _require(isinstance(value, int) and not isinstance(value, bool) and value >= 1,
+                 f"ROTATION.{name} 必须是 ≥ 1 的整数：{value!r}")
+    _require(isinstance(rp.COOLDOWN_DAYS, int) and rp.COOLDOWN_DAYS >= 0,
+             f"ROTATION.COOLDOWN_DAYS 必须是 ≥ 0 的整数：{rp.COOLDOWN_DAYS!r}")
+    _require(rp.MIN_VALID_BARS <= min(rp.AMOUNT_WINDOW, rp.MAX_WINDOW, rp.ILLIQ_WINDOW),
+             "ROTATION.MIN_VALID_BARS 不能大于 AMOUNT_WINDOW / MAX_WINDOW / ILLIQ_WINDOW")
+    _require(0 < rp.TOP_PCT < 1, f"ROTATION.TOP_PCT 必须在 (0, 1) 内：{rp.TOP_PCT}")
+    _require(0 <= rp.KEEP_PCT < 1 - rp.TOP_PCT,
+             f"ROTATION.KEEP_PCT 必须在 [0, 1 − TOP_PCT) 内：{rp.KEEP_PCT}")
+    _require(0 < rp.STOP_RATIO < 1, f"ROTATION.STOP_RATIO 必须在 (0, 1) 内：{rp.STOP_RATIO}")
+    _require(0 < rp.PRICE_MIN < rp.PRICE_MAX, "ROTATION.PRICE_MIN 必须 > 0 且 < PRICE_MAX")
+    _require(rp.PRICE_MIN_UNIVERSE > 0, "ROTATION.PRICE_MIN_UNIVERSE 必须 > 0")
+    _require(rp.MIN_AVG_AMOUNT >= 0, "ROTATION.MIN_AVG_AMOUNT 必须 ≥ 0")
+    _require(-0.1 <= rp.CHASE_MAX <= 0.1, f"ROTATION.CHASE_MAX 必须在 [−0.1, 0.1] 内：{rp.CHASE_MAX}")
+    _require(1.0 <= rp.BUY_LIMIT_MULT <= 1.1, f"ROTATION.BUY_LIMIT_MULT 必须在 [1, 1.1] 内：{rp.BUY_LIMIT_MULT}")
+    _require(0.9 <= rp.SELL_LIMIT_MULT <= 1.0, f"ROTATION.SELL_LIMIT_MULT 必须在 [0.9, 1] 内：{rp.SELL_LIMIT_MULT}")
+    _require(0 <= rp.OPEN_SLIPPAGE < 0.05, f"ROTATION.OPEN_SLIPPAGE 必须在 [0, 0.05) 内：{rp.OPEN_SLIPPAGE}")
+    _require(rp.BT_START < rp.OOS_START, "ROTATION.BT_START 必须早于 OOS_START")
+
+
 def validate() -> None:
     """校验全部参数（默认启动自检）；任何违反约束的情况都抛出 ConfigError。"""
     _require(isinstance(STRATEGY, StrategyParams), "STRATEGY 必须是 StrategyParams 实例")
@@ -660,6 +731,8 @@ def validate() -> None:
     _validate_backtest(BACKTEST)
     _validate_runtime()
     _validate_strategies()
+    _require(isinstance(ROTATION, RotationParams), "ROTATION 必须是 RotationParams 实例")
+    _validate_rotation(ROTATION)
 
 
 # 启动时自动加载项目根目录的 .env（不存在时静默跳过）

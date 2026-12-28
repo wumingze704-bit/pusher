@@ -1,0 +1,97 @@
+{
+  "strategy": "low_turn_trend",
+  "regime_on": false,
+  "start": 20211103,
+  "end": 20261227,
+  "exit_code": 0,
+  "seconds": 1615.5,
+  "summary": {
+    "start": 20211103,
+    "end": 20261225,
+    "n_days": 1250,
+    "n_signals": 33763,
+    "n_signals_filled": 12365,
+    "n_trades": 361,
+    "win_rate": 0.16066481994459833,
+    "expectancy_r": -0.23664413885560628,
+    "profit_factor": 0.5652300964441805,
+    "payoff_ratio": 2.8745594497393956,
+    "avg_win_pct": 0.13039775445932042,
+    "avg_loss_pct": -0.04536269182783544,
+    "total_return": -0.7229708776090936,
+    "annual_return": -0.22800742038136235,
+    "max_drawdown": 0.7447712721598377,
+    "avg_hold_days": 7.81994459833795,
+    "exposure": 0.8736,
+    "max_consec_losses": 31,
+    "total_fees": 4252.454935207948,
+    "total_pnl": -14459.417552181867,
+    "fee_to_pnl_ratio": 0.2940958665770234,
+    "final_equity": 5540.582447818128,
+    "initial_capital": 20000.0,
+    "exit_reasons": {
+      "跌破MA20": 175,
+      "止损": 157,
+      "跌破MA10": 21,
+      "收盘破位": 6,
+      "强制平仓": 2
+    },
+    "skipped": {
+      "参考股数为0": 97,
+      "现金不足": 137,
+      "持仓已满": 31019,
+      "闸门暂停": 0
+    },
+    "skipped_total": 31253,
+    "signal_stats": {
+      "n": 12365,
+      "win_rate": 0.21665992721391023,
+      "expectancy_r": -0.08105363960753663,
+      "profit_factor": 0.8365352142424477
+    },
+    "zero_share": {
+      "n_signals": 97,
+      "ratio_of_signals": 0.0028729674495749785,
+      "price_distribution": {
+        "n": 97,
+        "min": 19.98,
+        "p25": 29.3,
+        "median": 37.58,
+        "p75": 51.05,
+        "max": 110.6
+      },
+      "shadow_stats": {
+        "n": 97,
+        "win_rate": 0.15463917525773196,
+        "expectancy_r": -0.300492469267709,
+        "profit_factor": 0.5003913077307414
+      },
+      "other_shadow_stats": {
+        "n": 12268,
+        "win_rate": 0.21715030974894034,
+        "expectancy_r": -0.07931859180210489,
+        "profit_factor": 0.8397645297685424
+      }
+    },
+    "regime": {
+      "days": {
+        "正常": 1250,
+        "减半": 0,
+        "暂停": 0
+      },
+      "rules": {},
+      "n_rule_keys": 0
+    }
+  },
+  "audit": {
+    "ok": true,
+    "keys": [
+      "checked_equity_days",
+      "checked_trades",
+      "ok",
+      "r6_dates",
+      "r6_sampled"
+    ]
+  },
+  "report_dir": ""
+}

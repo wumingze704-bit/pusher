@@ -4187,6 +4187,19 @@ def _industry_ids(codes: np.ndarray) -> np.ndarray | None:
     return out
 
 
+def industry_ids(codes) -> np.ndarray | None:
+    """行业编号（公开接口，短线轮动用）：``(N,) int16``，-1 = 未知 / 无行业；没有行业文件返回 None。"""
+    return _industry_ids(np.asarray(codes))
+
+
+def industry_names() -> dict[int, str]:
+    """代码 → 行业名称（只用于推送展示）；没有行业文件时返回空字典。"""
+    frame = load_industry()
+    if frame is None or len(frame) == 0:
+        return {}
+    return {int(code): str(name).strip() for code, name in zip(frame["code"], frame["industry"]) if str(name).strip()}
+
+
 def _load_extras_wide(dates: np.ndarray, codes: np.ndarray, columns=("turn",)) -> dict[str, np.ndarray] | None:
     """``data/extras.parquet`` 的指定列 → T×N 宽表（float32；缺失为 NaN，停牌日也一样）；没有文件返回 None。"""
     path = Path(config.PATHS.extras_file)

@@ -519,6 +519,7 @@ class ScanResult:
     rejects: list
     sections: list[ScanSection] = field(default_factory=list)
     holdings: list = field(default_factory=list)
+    rotation: object | None = None  # 短线轮动的当日结果（rotation.RotationResult），未启用时为 None
 
 
 def _breadth_row(f: Features, t: int) -> float:
