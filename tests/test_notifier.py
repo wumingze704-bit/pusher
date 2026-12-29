@@ -604,7 +604,7 @@ def test_send_daily_correction_report(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _rotation_rot(*, realized=None, sells=(), buys=(), date=20261229, equity=100000.0):
+def _rotation_rot(*, realized=None, realized_base=None, sells=(), buys=(), date=20261229, equity=100000.0):
     from types import SimpleNamespace
 
     return SimpleNamespace(
@@ -614,7 +614,11 @@ def _rotation_rot(*, realized=None, sells=(), buys=(), date=20261229, equity=100
         orders=SimpleNamespace(sells=tuple(sells), buys=tuple(buys)),
         fills=(),
         holdings=(),
-        book=SimpleNamespace(cash=100000.0, realized=dict(realized or {})),
+        book=SimpleNamespace(
+            cash=100000.0,
+            realized=dict(realized or {}),
+            realized_base=dict(realized_base if realized_base is not None else {2026: 100000.0}),
+        ),
         equity=float(equity),
         date=int(date),
         next_date=int(date) + 1,
@@ -623,7 +627,7 @@ def _rotation_rot(*, realized=None, sells=(), buys=(), date=20261229, equity=100
 
 
 def test_rotation_template_uses_position_size_and_year_realized_pnl():
-    """买入行写「仓位约 x%」（不再写股数），账户段删除，改为「本年度已实现盈亏」。"""
+    """标题只留日期、无观察提示；买入行写「仓位约 x%」；账户段换成「本年度已实现盈亏」百分比。"""
     from types import SimpleNamespace
 
     rot = _rotation_rot(
@@ -633,11 +637,13 @@ def test_rotation_template_uses_position_size_and_year_realized_pnl():
     rep = dm.UpdateReport(date=20261229, source="tx", rows_added=20, n_stocks=3184)
     res = SimpleNamespace(date=20261229, rotation=rot, holdings=(), next_date=20261230)
     _summary, md = nf.format_daily(rep, res)
+    assert md.startswith("## 短线轮动 · 2026-12-29\n")
+    assert "适用于" not in md and "观察：" not in md
     assert "仓位约 16.9%" in md  # 4700 × 3.60 / 100,000
     buy_block = md.split("### 明日买入")[1].split("### 持仓")[0]
     assert "股" not in buy_block
     assert "### 账户" not in md and "现金" not in md
-    assert "- 本年度已实现盈亏：+1,235 元" in md
+    assert "- 本年度已实现盈亏：+1.2%" in md  # 1234.5 / 100,000 = 1.2%
 
 
 def test_rotation_sell_line_keeps_shares():
@@ -650,17 +656,19 @@ def test_rotation_sell_line_keeps_shares():
 
 
 def test_year_realized_text_signs():
-    """本年度已实现盈亏：正数带 +、负数带 -、0 或缺失显示 0。"""
+    """本年度已实现盈亏是百分比：正数带 +、负数带 -、0 显示 0.0%；没有基数时按 ROTATION.CAPITAL。"""
     from types import SimpleNamespace
 
-    def rot_with(value):
+    def rot_with(value, base=100000.0):
         realized = {2026: value} if value is not None else {}
-        return SimpleNamespace(book=SimpleNamespace(realized=realized), date=20261229)
+        realized_base = {2026: base} if base is not None else {}
+        return SimpleNamespace(book=SimpleNamespace(realized=realized, realized_base=realized_base), date=20261229)
 
-    assert nf._year_realized_text(rot_with(0.0)) == "0"
-    assert nf._year_realized_text(rot_with(1234.6)) == "+1,235"
-    assert nf._year_realized_text(rot_with(-980.2)) == "-980"
-    assert nf._year_realized_text(rot_with(None)) == "0"
+    assert nf._year_realized_text(rot_with(0.0)) == "0.0%"
+    assert nf._year_realized_text(rot_with(1234.6)) == "+1.2%"
+    assert nf._year_realized_text(rot_with(-980.2)) == "-1.0%"
+    assert nf._year_realized_text(rot_with(None)) == "0.0%"
+    assert nf._year_realized_text(rot_with(5000.0, base=None)) == "+5.0%"
 
 
 # ---------------------------------------------------------------------------

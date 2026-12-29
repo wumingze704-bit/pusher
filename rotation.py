@@ -118,6 +118,7 @@ class Book:
     settled_through: int = 0
     updated: int = 0
     realized: dict = field(default_factory=dict)  # 年份（int）→ 已实现盈亏（元，扣除买卖费用）
+    realized_base: dict = field(default_factory=dict)  # 年份（int）→ 本年初权益（元，算已实现盈亏百分比用）
 
 
 @dataclass(frozen=True)
@@ -517,6 +518,7 @@ def book_to_dict(book: Book) -> dict:
         "settled_through": int(book.settled_through),
         "updated": int(book.updated),
         "realized": {str(int(k)): round(float(v), 4) for k, v in sorted(book.realized.items())},
+        "realized_base": {str(int(k)): round(float(v), 4) for k, v in sorted(book.realized_base.items())},
     }
 
 
@@ -538,8 +540,9 @@ def book_from_dict(raw: dict) -> Book:
             pending=_orders_from_dict(raw.get("pending")),
             settled_through=int(raw.get("settled_through", 0) or 0),
             updated=int(raw.get("updated", 0) or 0),
-            # 旧账本没有 realized 字段：按空字典处理（2026-12-29 起才开始按年累计）
+            # 旧账本没有 realized / realized_base 字段：按空字典处理（2026-12-29 起才开始按年累计）
             realized={int(str(k)): float(v) for k, v in (raw.get("realized") or {}).items()},
+            realized_base={int(str(k)): float(v) for k, v in (raw.get("realized_base") or {}).items()},
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise RotationBookError(f"账本内容不合法：{exc}") from exc
@@ -644,10 +647,14 @@ def run_daily(panel, today: int, next_day: int, industry=None, names=None, indus
             notes.append(f"{int(pos.code):06d} 不在最近的行情里（可能已退市或长期停牌），请手工处理")
     feat = compute_features(panel, rp)
     t = int(dates.size) - 1
+    eq = equity(book, panel, t, col)
+    year = int(today) // 10000
+    if year not in book.realized_base:  # 本年初权益：账本在该年第一次运行时按当日收盘权益记录
+        book = replace(book, realized_base={**book.realized_base, year: float(eq)})
     orders = replace(decide(feat, panel, t, book, industry, rp, col), for_date=int(next_day))
     return RotationResult(
         date=int(today), next_date=int(next_day), book=book, orders=orders, fills=tuple(fills),
-        settled_date=int(settled), equity=equity(book, panel, t, col),
+        settled_date=int(settled), equity=eq,
         holdings=_holding_rows(book, feat, panel, t, col), names=dict(names or {}),
         industries=dict(industries or {}), warnings=tuple(notes),
     )

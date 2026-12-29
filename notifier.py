@@ -982,7 +982,6 @@ def format_daily(rep, res) -> tuple[str, str]:
     return _format_legacy_vcp(rep, res)
 
 
-ROTATION_OBSERVE_NOTE = "观察：参数来自 2022-10 至 2026-12 的回测，还没有在更长的历史上验证，仓位请自行决定"
 ROTATION_DISCIPLINE = (
     "> 全部委托在集合竞价（9:15–9:25）挂限价单：买入开盘价高于限价就不买；"
     "卖出开盘价低于限价当天不卖，次日继续挂。实际成交与推算不同时，用 `python main.py rotation-book` 修正账本。"
@@ -1006,18 +1005,24 @@ def _rotation_position_text(order, equity) -> str:
 
 
 def _year_realized_text(rot) -> str:
-    """本年度已实现盈亏（元）：账本 ``realized`` 里当前年份的累计，带正负号。"""
-    realized = getattr(getattr(rot, "book", None), "realized", None) or {}
+    """本年度已实现盈亏（百分比）：本年度已实现盈亏 ÷ 本年初权益（账本首次记录该年时的收盘权益）。"""
+    book = getattr(rot, "book", None)
+    realized = getattr(book, "realized", None) or {}
+    base = getattr(book, "realized_base", None) or {}
     year = int(getattr(rot, "date", 0) or 0) // 10000
     try:
-        value = float(realized.get(year, 0.0))
+        pnl = float(realized.get(year, 0.0) or 0.0)
+        base_value = float(base.get(year, 0.0) or 0.0)
     except (TypeError, ValueError):
-        value = 0.0
-    if value > 0:
-        return "+" + _money(value)
-    if value < 0:
-        return "-" + _money(abs(value))
-    return "0"
+        pnl, base_value = 0.0, 0.0
+    if base_value <= 0:
+        base_value = float(config.ROTATION.CAPITAL)
+    pct = pnl / base_value
+    if pct > 0:
+        return f"+{pct * 100:.1f}%"
+    if pct < 0:
+        return f"-{abs(pct) * 100:.1f}%"
+    return "0.0%"
 
 
 def _rotation_order_lines(rot) -> list[str]:
@@ -1080,7 +1085,7 @@ def _rotation_holding_lines(rot, slots: int) -> list[str]:
         lines.append(f"- {label} · " + " · ".join(bits))
     if not rot.holdings:
         lines.append("- 空仓")
-    lines += ["", f"- 本年度已实现盈亏：{_year_realized_text(rot)} 元"]
+    lines += ["", f"- 本年度已实现盈亏：{_year_realized_text(rot)}"]
     lines += [f"- ⚠ {w}" for w in rot.warnings]
     return lines
 
@@ -1089,11 +1094,10 @@ def _format_rotation_daily(rep, res) -> tuple[str, str]:
     """短线轮动的每日报告：明日卖出 / 明日买入 / 今日结算 / 持仓 / 本年度已实现盈亏。"""
     rot = res.rotation
     date = int(getattr(res, "date", 0) or getattr(rep, "date", 0) or rot.date)
-    next_text = f"（适用于 {_fmt_mmdd(rot.next_date)}）" if rot.next_date else ""
     n_stocks = int(getattr(rep, "n_stocks", 0) or 0)
     ex_events = list(getattr(rep, "ex_events", None) or [])
     stats = f"数据源 {_source_text(getattr(rep, 'source', ''))} · 更新 {n_stocks:,} 只 · 今日除权 {len(ex_events)} 只"
-    lines = [f"## 短线轮动 · {_fmt_day(date)}{next_text}", "", f"> {ROTATION_OBSERVE_NOTE}", "", stats, ""]
+    lines = [f"## 短线轮动 · {_fmt_day(date)}", "", stats, ""]
     lines += _rotation_order_lines(rot)
     lines += _rotation_fill_lines(rot)
     lines += _rotation_holding_lines(rot, int(config.ROTATION.SLOTS))

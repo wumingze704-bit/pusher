@@ -10,17 +10,20 @@ BP = config.BACKTEST
 
 
 def test_book_realized_roundtrip_and_old_book_compatible():
-    """``book_to_dict`` / ``book_from_dict`` 保留 realized；旧账本（没有该字段）读出为空字典。"""
-    book = rot.Book(cash=1000.0, realized={2026: -123.45, 2025: 200.0})
+    """``book_to_dict`` / ``book_from_dict`` 保留 realized / realized_base；旧账本（没有字段）读出为空字典。"""
+    book = rot.Book(cash=1000.0, realized={2026: -123.45, 2025: 200.0}, realized_base={2026: 100000.0})
     payload = rot.book_to_dict(book)
     assert payload["realized"] == {"2025": 200.0, "2026": -123.45}
-    assert rot.book_from_dict(payload).realized == {2025: 200.0, 2026: -123.45}
+    assert payload["realized_base"] == {"2026": 100000.0}
+    restored = rot.book_from_dict(payload)
+    assert restored.realized == {2025: 200.0, 2026: -123.45}
+    assert restored.realized_base == {2026: 100000.0}
 
     old = {
         "version": 1, "cash": 100.0, "positions": [], "cooldown": {}, "pending": None,
         "settled_through": 0, "updated": 0,
     }
-    assert rot.book_from_dict(old).realized == {}
+    assert rot.book_from_dict(old).realized == {} and rot.book_from_dict(old).realized_base == {}
 
 
 def test_settle_accumulates_realized_pnl_by_year():
