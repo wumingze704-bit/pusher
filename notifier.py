@@ -1,4 +1,15 @@
-"""微信推送与报告格式化（DESIGN_SPEC §5；T15）。
+"""推送与报告格式化（DESIGN_SPEC §5；T15）。
+
+推送通道（环境变量 ``PUSH_CHANNEL``，缺省自动判断）：
+
+- ``wecom``：企业微信群机器人 Webhook（``WECOM_WEBHOOK`` 完整地址，或 ``WECOM_KEY``）；
+- ``bark``：Bark（iOS，APNs；``BARK_KEY`` 填 App 里的 key 或完整推送地址，可选 ``BARK_SERVER``）；
+- ``wxpusher``：WxPusher（微信；``WXPUSHER_APP_TOKEN`` + ``WXPUSHER_UIDS``，需用户先订阅应用）。
+
+- ``send_markdown`` 超时 10 秒，失败重试 3 次（间隔 2s / 5s / 10s），仍失败则写入
+  ``logs/unsent/<时间>.md`` 并记录 ERROR。
+- 密钥只从环境变量读取；日志和告警内容里最多出现前 4 位，绝不写出完整密钥。
+
 
 - ``send_markdown`` 通过 WxPusher 发送 markdown：超时 10 秒，失败重试 3 次
   （间隔 2s / 5s / 10s），仍失败则写入 ``logs/unsent/<时间>.md`` 并记录 ERROR。
@@ -19,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
 import traceback
 import uuid
@@ -33,6 +45,17 @@ import config
 logger = logging.getLogger(__name__)
 
 WXPUSHER_URL = "https://wxpusher.zjiecode.com/api/send/message"
+WECOM_WEBHOOK_BASE = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key="
+WECOM_MAX_BYTES = 4096  # 企业微信 markdown 内容上限（UTF-8 字节）
+PUSH_CHANNEL_ENV = "PUSH_CHANNEL"  # wecom / bark / wxpusher（留空自动判断）
+WECOM_WEBHOOK_ENV = "WECOM_WEBHOOK"  # 群机器人完整 Webhook 地址（推荐）
+WECOM_KEY_ENV = "WECOM_KEY"  # 或只写 Webhook 的 key
+BARK_SERVER_DEFAULT = "https://api.day.app"
+BARK_GROUP = "VCP"  # Bark 通知分组
+BARK_MAX_BODY_CHARS = 3500  # APNs 4KB 上限，留余量
+PUSH_CHANNEL_ENV = "PUSH_CHANNEL"  # bark / wxpusher（留空 = 有 BARK_KEY 用 bark，否则 wxpusher）
+BARK_KEY_ENV = "BARK_KEY"  # Bark App 里的 key，或完整推送地址 https://api.day.app/<key>/
+BARK_SERVER_ENV = "BARK_SERVER"  # 自建 Bark 服务器（可选）
 CONTENT_TYPE_MARKDOWN = 3
 NOTIFY_TIMEOUT = 10.0  # §5：推送超时 10 秒（§9 的 HTTP_TIMEOUT 是行情接口用的）
 RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 10.0)  # §5：失败重试 3 次，间隔 2s / 5s / 10s
@@ -120,12 +143,81 @@ def _token_hint(token: str) -> str:
     return f"{token[:4]}{TOKEN_MASK_SUFFIX}" if token else "(空)"
 
 
+def _env_value(name: str) -> str:
+    """读取环境变量（导入 ``config`` 时已把根目录 ``.env`` 加载进 ``os.environ``）。"""
+    return str(os.environ.get(name, "") or "").strip()
+
+
+def _wecom_url() -> str:
+    """企业微信群机器人 Webhook 地址：``WECOM_WEBHOOK``（完整地址）或 ``WECOM_KEY``（只写 key）。"""
+    url = _env_value(WECOM_WEBHOOK_ENV)
+    if url:
+        return url if url.startswith(("http://", "https://")) else WECOM_WEBHOOK_BASE + url
+    key = _env_value(WECOM_KEY_ENV)
+    return f"{WECOM_WEBHOOK_BASE}{key}" if key else ""
+
+
+def _wecom_secret() -> str:
+    """企业微信 Webhook 里的 key 部分（只用于掩码与脱敏，日志不输出完整内容）。"""
+    secret = _env_value(WECOM_KEY_ENV)
+    if secret:
+        return secret
+    url = _env_value(WECOM_WEBHOOK_ENV)
+    if not url:
+        return ""
+    if "key=" in url:
+        return url.split("key=", 1)[-1].strip()
+    return url.rstrip("/").rsplit("/", 1)[-1]
+
+
+def _truncate_bytes(text: str, limit: int) -> str:
+    """按 UTF-8 字节数截断（企业微信 markdown 上限 4096 字节）。"""
+    raw = str(text).encode("utf-8")
+    if len(raw) <= limit:
+        return str(text)
+    suffix = "…"
+    cut = raw[: limit - len(suffix.encode("utf-8"))].decode("utf-8", errors="ignore")
+    return cut + suffix
+
+
 def _safe_token() -> str | None:
-    """尽量取到 token 用于脱敏；取不到时返回 None（不抛出）。"""
+    """尽量取到用于脱敏的密钥（企业微信 key / WxPusher token / Bark key）；取不到返回 None。"""
+    for value in (_wecom_secret(), _env_value("WXPUSHER_APP_TOKEN"), _env_value(BARK_KEY_ENV)):
+        if value:
+            return value
     try:
         return config.get_secret("WXPUSHER_APP_TOKEN")
     except config.ConfigError:
         return None
+
+
+def _parse_bark_key(raw: str, server: str) -> tuple[str, str]:
+    """``BARK_KEY`` 可以只写 key，也可以写 Bark App 里的完整推送地址；返回 ``(key, server)``。"""
+    text = str(raw or "").strip().rstrip("/")
+    if text.startswith("http://") or text.startswith("https://"):
+        parts = text.split("/")
+        parsed_server = "/".join(parts[:3])
+        key = parts[3] if len(parts) > 3 else ""
+        return key, parsed_server or server
+    return text, server
+
+
+def _plain_text(md: str) -> str:
+    """把 markdown 轻度转成纯文本（Bark 不渲染 markdown）：去标题井号、加粗与反引号。"""
+    lines: list[str] = []
+    for line in str(md or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            line = stripped.lstrip("#").strip()
+        elif stripped.startswith(">"):
+            line = stripped.lstrip(">").strip()
+        lines.append(line.replace("**", "").replace("`", "").rstrip())
+    out = "\n".join(lines)
+    while "\n\n\n" in out:
+        out = out.replace("\n\n\n", "\n\n")
+    if len(out) > BARK_MAX_BODY_CHARS:
+        out = out[: BARK_MAX_BODY_CHARS - 1] + "…"
+    return out
 
 
 def _redact(text: str, token: str | None) -> str:
@@ -214,6 +306,18 @@ def _post_once(payload: dict) -> bool:
     if code != 1000:
         logger.warning("推送返回失败：code=%s msg=%s", code, body.get("msg", ""))
         return False
+    data = body.get("data")
+    if isinstance(data, list) and data:
+        bad = [item for item in data if not isinstance(item, dict) or item.get("code") != 1000]
+        if bad:
+            first = bad[0] if isinstance(bad[0], dict) else {}
+            logger.warning(
+                "推送返回失败：uid=%s code=%s status=%s",
+                _token_hint(str(first.get("uid", ""))),
+                first.get("code"),
+                first.get("status", ""),
+            )
+            return False
     return True
 
 
@@ -247,18 +351,163 @@ def _load_push_config() -> tuple[str, list[str]] | None:
     return token, uids
 
 
-def send_markdown(summary: str, md: str) -> bool:
-    """发送一条 markdown 消息（§5），返回是否成功。
+def _load_channel() -> tuple[str, dict] | None:
+    """当前推送通道与配置。
 
-    失败重试 3 次（间隔 2s / 5s / 10s）；仍失败则写入 ``logs/unsent/`` 并返回 False。
+    - ``PUSH_CHANNEL=wecom``（或未设置且有 ``WECOM_WEBHOOK`` / ``WECOM_KEY``）→ 企业微信：``{"url", "secret"}``；
+    - ``PUSH_CHANNEL=bark``（或未设置且有 ``BARK_KEY``）→ Bark：``{"key", "server"}``；
+    - ``PUSH_CHANNEL=wxpusher``（或都没有）→ WxPusher：``{"token", "uids"}``。
+    配置缺失时记录错误并返回 None（日志不含密钥内容）。
+    """
+    channel = _env_value(PUSH_CHANNEL_ENV).lower()
+    if not channel:
+        if _wecom_url():
+            channel = "wecom"
+        elif _env_value(BARK_KEY_ENV):
+            channel = "bark"
+        else:
+            channel = "wxpusher"
+    if channel == "wecom":
+        url = _wecom_url()
+        if not url:
+            logger.error("推送配置缺失：通道 wecom 但没有 WECOM_WEBHOOK / WECOM_KEY")
+            return None
+        return "wecom", {"url": url, "secret": _wecom_secret()}
+    if channel == "bark":
+        server = _env_value(BARK_SERVER_ENV) or BARK_SERVER_DEFAULT
+        key, server = _parse_bark_key(_env_value(BARK_KEY_ENV), server)
+        if not key:
+            logger.error("推送配置缺失：通道 bark 但没有 BARK_KEY")
+            return None
+        return "bark", {"key": key, "server": server}
+    if channel == "wxpusher":
+        loaded = _load_push_config()
+        if loaded is None:
+            return None
+        token, uids = loaded
+        return "wxpusher", {"token": token, "uids": uids}
+    logger.error("未知的 PUSH_CHANNEL：%r（支持 bark / wxpusher）", channel)
+    return None
+
+
+def _post_bark_once(channel_cfg: dict, title: str, text: str) -> bool:
+    """发一次 Bark 推送（POST ``{server}/push``）；HTTP 200 且 body.code == 200 视为成功。"""
+    payload = {
+        "device_key": channel_cfg["key"],
+        "title": title,
+        "body": text,
+        "group": BARK_GROUP,
+    }
+    try:
+        response = requests.post(f"{channel_cfg['server']}/push", json=payload, timeout=NOTIFY_TIMEOUT)
+    except requests.RequestException as exc:
+        logger.warning("推送请求异常：%s", _short_error(exc))
+        return False
+    status = getattr(response, "status_code", 0)
+    if status != 200:
+        logger.warning("推送 HTTP 状态异常：%s", status)
+        return False
+    try:
+        body = response.json()
+    except ValueError as exc:
+        logger.warning("推送响应不是合法 JSON：%s", _short_error(exc))
+        return False
+    if not isinstance(body, dict):
+        logger.warning("推送响应格式异常：%s", type(body).__name__)
+        return False
+    code = body.get("code")
+    if code != 200:
+        logger.warning("Bark 返回失败：code=%s message=%s", code, body.get("message", ""))
+        return False
+    return True
+
+
+def _post_wecom_once(channel_cfg: dict, content: str) -> bool:
+    """发一次企业微信群机器人 markdown（截断到 4096 字节内）；HTTP 200 且 ``errcode == 0`` 视为成功。"""
+    payload = {
+        "msgtype": "markdown",
+        "markdown": {"content": _truncate_bytes(content, WECOM_MAX_BYTES)},
+    }
+    try:
+        response = requests.post(channel_cfg["url"], json=payload, timeout=NOTIFY_TIMEOUT)
+    except requests.RequestException as exc:
+        logger.warning("推送请求异常：%s", _short_error(exc))
+        return False
+    status = getattr(response, "status_code", 0)
+    if status != 200:
+        logger.warning("推送 HTTP 状态异常：%s", status)
+        return False
+    try:
+        body = response.json()
+    except ValueError as exc:
+        logger.warning("推送响应不是合法 JSON：%s", _short_error(exc))
+        return False
+    if not isinstance(body, dict):
+        logger.warning("推送响应格式异常：%s", type(body).__name__)
+        return False
+    errcode = body.get("errcode")
+    if errcode != 0:
+        logger.warning("企业微信返回失败：errcode=%s errmsg=%s", errcode, body.get("errmsg", ""))
+        return False
+    return True
+
+
+def _send_wecom(short: str, content: str, channel_cfg: dict) -> bool:
+    """企业微信通道：发送 markdown + 重试；失败写 ``logs/unsent/`` 并返回 False。"""
+    attempts = 1 + len(RETRY_DELAYS)
+    for attempt in range(attempts):
+        if attempt > 0:
+            _sleep(RETRY_DELAYS[attempt - 1])
+        if _post_wecom_once(channel_cfg, content):
+            logger.info(
+                "推送成功（%s，通道 wecom，尝试 %d 次，key=%s）",
+                short, attempt + 1, _token_hint(channel_cfg.get("secret", "")),
+            )
+            return True
+    logger.error(
+        "推送失败：重试 %d 次后仍失败（通道 wecom，key=%s），已写入 logs/unsent/",
+        len(RETRY_DELAYS), _token_hint(channel_cfg.get("secret", "")),
+    )
+    _save_unsent(short, content)
+    return False
+
+
+def _send_bark(short: str, content: str, channel_cfg: dict) -> bool:
+    """Bark 通道：markdown 转纯文本 + 重试；失败写 ``logs/unsent/`` 并返回 False。"""
+    text = _plain_text(content)
+    attempts = 1 + len(RETRY_DELAYS)
+    for attempt in range(attempts):
+        if attempt > 0:
+            _sleep(RETRY_DELAYS[attempt - 1])
+        if _post_bark_once(channel_cfg, short, text):
+            logger.info("推送成功（%s，通道 bark，尝试 %d 次，key=%s）", short, attempt + 1, _token_hint(channel_cfg["key"]))
+            return True
+    logger.error(
+        "推送失败：重试 %d 次后仍失败（通道 bark，key=%s），已写入 logs/unsent/",
+        len(RETRY_DELAYS), _token_hint(channel_cfg["key"]),
+    )
+    _save_unsent(short, content)
+    return False
+
+
+def send_markdown(summary: str, md: str) -> bool:
+    """发送一条报告（§5），返回是否成功。
+
+    通道由 ``_load_channel()`` 决定（``bark`` / ``wxpusher``）；失败重试 3 次
+    （间隔 2s / 5s / 10s），仍失败则写入 ``logs/unsent/`` 并返回 False。
     """
     content = _truncate_content(md)
     short = _short_summary(summary)
-    loaded = _load_push_config()
+    loaded = _load_channel()
     if loaded is None:
         _save_unsent(short, content)
         return False
-    token, uids = loaded
+    channel, channel_cfg = loaded
+    if channel == "wecom":
+        return _send_wecom(short, content, channel_cfg)
+    if channel == "bark":
+        return _send_bark(short, content, channel_cfg)
+    token, uids = channel_cfg["token"], channel_cfg["uids"]
     payload = {
         "appToken": token,
         "content": content,

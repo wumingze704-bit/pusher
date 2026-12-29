@@ -101,6 +101,8 @@ def _env(monkeypatch, tmp_path):
     """固定推送密钥与临时目录、去除重试等待、固定时间。"""
     monkeypatch.setenv("WXPUSHER_APP_TOKEN", TEST_TOKEN)
     monkeypatch.setenv("WXPUSHER_UIDS", TEST_UIDS)
+    for name in ("PUSH_CHANNEL", "WECOM_WEBHOOK", "WECOM_KEY", "BARK_KEY", "BARK_SERVER"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(config, "PATHS", config.Paths.under(tmp_path))
     monkeypatch.setattr(nf, "_sleep", lambda seconds: None)
     monkeypatch.setattr(nf, "_now", lambda: datetime(2025, 7, 8, 16, 31, 5, tzinfo=TZ))
@@ -390,6 +392,115 @@ def test_send_markdown_missing_config_returns_false(monkeypatch):
         raise config.ConfigError(f"缺少环境变量 {name}")
 
     monkeypatch.setattr(nf.config, "get_secret", _missing)
+    assert nf.send_markdown("摘要", "内容") is False
+    assert list((config.PATHS.log_dir / "unsent").glob("*.md"))
+
+
+def test_send_markdown_wecom_payload(monkeypatch):
+    """PUSH_CHANNEL=wecom + WECOM_WEBHOOK → POST webhook，msgtype=markdown。"""
+    monkeypatch.setenv("PUSH_CHANNEL", "wecom")
+    monkeypatch.setenv("WECOM_WEBHOOK", "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key-123")
+    calls = []
+
+    def fake_post(url, json=None, timeout=None):
+        calls.append({"url": url, "json": json, "timeout": timeout})
+        return FakeResponse({"errcode": 0, "errmsg": "ok"})
+
+    monkeypatch.setattr(nf.requests, "post", fake_post)
+    md = "## 短线轮动 · 2026-12-29\n\n- **002135 东南网架** · 4,700 股 · 限价 **3.60**"
+    assert nf.send_markdown("轮动 12-29 卖0买2", md) is True
+    assert len(calls) == 1
+    assert calls[0]["url"].startswith("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=")
+    assert calls[0]["json"]["msgtype"] == "markdown"
+    assert "002135 东南网架" in calls[0]["json"]["markdown"]["content"]
+
+
+def test_wecom_key_only_builds_webhook(monkeypatch):
+    """WECOM_KEY 只写 key 也能拼出完整 Webhook 地址。"""
+    monkeypatch.setenv("WECOM_KEY", "abc-123")
+    channel, cfg = nf._load_channel()
+    assert channel == "wecom"
+    assert cfg["url"] == nf.WECOM_WEBHOOK_BASE + "abc-123" and cfg["secret"] == "abc-123"
+
+
+def test_wecom_errcode_failure(monkeypatch):
+    """企业微信返回 errcode != 0（如 key 无效）→ 失败并写 logs/unsent/。"""
+    monkeypatch.setenv("PUSH_CHANNEL", "wecom")
+    monkeypatch.setenv("WECOM_KEY", "bad")
+    monkeypatch.setattr(
+        nf.requests, "post", lambda *a, **k: FakeResponse({"errcode": 93000, "errmsg": "invalid webhook url"})
+    )
+    assert nf.send_markdown("摘要", "内容") is False
+    assert list((config.PATHS.log_dir / "unsent").glob("*.md"))
+
+
+def test_wecom_truncates_to_4096_bytes(monkeypatch):
+    """内容超过 4096 字节时按字节截断（不切坏多字节字符）。"""
+    monkeypatch.setenv("PUSH_CHANNEL", "wecom")
+    monkeypatch.setenv("WECOM_KEY", "k")
+    calls = []
+
+    def fake_post(url, json=None, timeout=None):
+        calls.append(json)
+        return FakeResponse({"errcode": 0, "errmsg": "ok"})
+
+    monkeypatch.setattr(nf.requests, "post", fake_post)
+    assert nf.send_markdown("摘要", "中文" * 2000) is True
+    content = calls[0]["markdown"]["content"]
+    assert len(content.encode("utf-8")) <= nf.WECOM_MAX_BYTES
+    assert content.endswith("…")
+
+
+def test_wxpusher_uid_not_subscribed_is_failure(monkeypatch):
+    """整体 code=1000 但 data 里某个 UID 未订阅（1001）→ 视为失败（不误报成功）。"""
+    body = {
+        "code": 1000,
+        "msg": "处理成功",
+        "data": [{"uid": "UID_x", "code": 1001, "status": "用户UID=[UID_x]未订阅应用"}],
+        "success": True,
+    }
+    monkeypatch.setattr(nf.requests, "post", lambda *a, **k: FakeResponse(body))
+    assert nf.send_markdown("摘要", "内容") is False
+
+
+def test_send_markdown_bark_channel_payload(monkeypatch):
+    """PUSH_CHANNEL=bark + BARK_KEY → POST {server}/push，markdown 转纯文本。"""
+    monkeypatch.setenv("PUSH_CHANNEL", "bark")
+    monkeypatch.setenv("BARK_KEY", "testkey123456")
+    calls = []
+
+    def fake_post(url, json=None, timeout=None):
+        calls.append({"url": url, "json": json, "timeout": timeout})
+        return FakeResponse({"code": 200, "message": "success", "timestamp": 1700000000})
+
+    monkeypatch.setattr(nf.requests, "post", fake_post)
+    md = "## 短线轮动 · 2026-12-29\n\n### 明日买入\n\n- **002135 东南网架** · 4,700 股 · 限价 **3.60**"
+    assert nf.send_markdown("轮动 12-29 卖0买2", md) is True
+    assert len(calls) == 1
+    assert calls[0]["url"] == "https://api.day.app/push"
+    payload = calls[0]["json"]
+    assert payload["device_key"] == "testkey123456"
+    assert payload["group"] == "VCP"
+    assert payload["title"].startswith("轮动 12-29")
+    assert "##" not in payload["body"] and "**" not in payload["body"]
+    assert "002135 东南网架 · 4,700 股 · 限价 3.60" in payload["body"]
+
+
+def test_bark_key_accepts_full_url_and_custom_server(monkeypatch):
+    """BARK_KEY 可以直接写 Bark App 里的完整推送地址（含自定义服务器）。"""
+    monkeypatch.setenv("BARK_KEY", "https://bark.example.com/abc123XYZ/")
+    channel, cfg = nf._load_channel()
+    assert channel == "bark"
+    assert cfg["server"] == "https://bark.example.com" and cfg["key"] == "abc123XYZ"
+
+
+def test_bark_failure_code_is_failure(monkeypatch):
+    """Bark 返回 code != 200（如 key 无效）→ 失败，写 logs/unsent/。"""
+    monkeypatch.setenv("PUSH_CHANNEL", "bark")
+    monkeypatch.setenv("BARK_KEY", "badkey")
+    monkeypatch.setattr(
+        nf.requests, "post", lambda *a, **k: FakeResponse({"code": 400, "message": "failed to get device token"})
+    )
     assert nf.send_markdown("摘要", "内容") is False
     assert list((config.PATHS.log_dir / "unsent").glob("*.md"))
 

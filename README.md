@@ -22,12 +22,17 @@ docs/  reports/      设计书、任务清单与各任务的交付说明
 ## 2. 环境与安装
 
 - Python **3.12**（建议 `uv venv --python 3.12 .venv`）；依赖锁定在 `requirements.txt`（pandas / numpy / pyarrow / baostock / akshare / requests / pytest）。
-- 项目根目录 `.env`（权限 600）放推送密钥，**不要提交到 git**：
+- 项目根目录 `.env`（权限 600）放推送配置，**不要提交到 git**。默认用企业微信群机器人（免费、无配额）：
 
 ```dotenv
-WXPUSHER_APP_TOKEN=AT_xxxxxxxxxxxxxxxx
-WXPUSHER_UIDS=UID_xxxxxxxxxxxxxxxx
+PUSH_CHANNEL=wecom
+WECOM_WEBHOOK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxxxxxx-xxxx-xxxx
 ```
+
+（也可以只写 `WECOM_KEY=xxxxxxxx-xxxx-xxxx`。）备选通道：Bark（iPhone APNs，`PUSH_CHANNEL=bark` + `BARK_KEY=https://api.day.app/<key>/`）、
+WxPusher（微信，`PUSH_CHANNEL=wxpusher` + `WXPUSHER_APP_TOKEN` / `WXPUSHER_UIDS`，需要微信用户先扫该应用的关注二维码订阅，否则返回 `1001 未订阅`）。
+
+发一条测试消息：`python tools/test_push.py`（`--no-send` 只检查配置）。
 
 安装：
 
