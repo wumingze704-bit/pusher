@@ -600,6 +600,70 @@ def test_send_daily_correction_report(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# 轮动日报模板（2026-12-30：买入写仓位、账户段换成「本年度已实现盈亏」）
+# ---------------------------------------------------------------------------
+
+
+def _rotation_rot(*, realized=None, sells=(), buys=(), date=20261229, equity=100000.0):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        names={2135: "东南网架", 603567: "珍宝岛"},
+        ex_notes={},
+        industries={2135: "C33金属制品业"},
+        orders=SimpleNamespace(sells=tuple(sells), buys=tuple(buys)),
+        fills=(),
+        holdings=(),
+        book=SimpleNamespace(cash=100000.0, realized=dict(realized or {})),
+        equity=float(equity),
+        date=int(date),
+        next_date=int(date) + 1,
+        warnings=(),
+    )
+
+
+def test_rotation_template_uses_position_size_and_year_realized_pnl():
+    """买入行写「仓位约 x%」（不再写股数），账户段删除，改为「本年度已实现盈亏」。"""
+    from types import SimpleNamespace
+
+    rot = _rotation_rot(
+        realized={2026: 1234.5},
+        buys=(SimpleNamespace(code=2135, shares=4700, limit=3.60, pct=0.999),),
+    )
+    rep = dm.UpdateReport(date=20261229, source="tx", rows_added=20, n_stocks=3184)
+    res = SimpleNamespace(date=20261229, rotation=rot, holdings=(), next_date=20261230)
+    _summary, md = nf.format_daily(rep, res)
+    assert "仓位约 16.9%" in md  # 4700 × 3.60 / 100,000
+    buy_block = md.split("### 明日买入")[1].split("### 持仓")[0]
+    assert "股" not in buy_block
+    assert "### 账户" not in md and "现金" not in md
+    assert "- 本年度已实现盈亏：+1,235 元" in md
+
+
+def test_rotation_sell_line_keeps_shares():
+    """卖出行仍写股数（卖出全部持仓）。"""
+    from types import SimpleNamespace
+
+    rot = _rotation_rot(sells=(SimpleNamespace(code=2135, shares=4700, limit=3.42, reason="持有满 3 天且跌出前 2%", retry=False),))
+    lines = nf._rotation_order_lines(rot)
+    assert any("4,700 股" in line and "限价 **3.42**" in line for line in lines)
+
+
+def test_year_realized_text_signs():
+    """本年度已实现盈亏：正数带 +、负数带 -、0 或缺失显示 0。"""
+    from types import SimpleNamespace
+
+    def rot_with(value):
+        realized = {2026: value} if value is not None else {}
+        return SimpleNamespace(book=SimpleNamespace(realized=realized), date=20261229)
+
+    assert nf._year_realized_text(rot_with(0.0)) == "0"
+    assert nf._year_realized_text(rot_with(1234.6)) == "+1,235"
+    assert nf._year_realized_text(rot_with(-980.2)) == "-980"
+    assert nf._year_realized_text(rot_with(None)) == "0"
+
+
+# ---------------------------------------------------------------------------
 # live 测试（真实发送到手机，默认跳过：pytest -m live）
 # ---------------------------------------------------------------------------
 

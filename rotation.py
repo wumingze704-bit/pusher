@@ -109,7 +109,7 @@ class Fill:
 
 @dataclass(frozen=True)
 class Book:
-    """轮动账本：现金、持仓、卖出冷却期（代码 → 卖出决策日）、待执行委托。"""
+    """轮动账本：现金、持仓、卖出冷却期（代码 → 卖出决策日）、待执行委托、按年已实现盈亏。"""
 
     cash: float
     positions: tuple[Position, ...] = ()
@@ -117,6 +117,7 @@ class Book:
     pending: Orders | None = None
     settled_through: int = 0
     updated: int = 0
+    realized: dict = field(default_factory=dict)  # 年份（int）→ 已实现盈亏（元，扣除买卖费用）
 
 
 @dataclass(frozen=True)
@@ -447,6 +448,7 @@ def settle(book: Book, orders: Orders, panel, x: int, rp=None, bp=None, col=None
     day = int(panel.dates[x])
     cash = float(book.cash)
     positions = {int(p.code): p for p in book.positions}
+    realized = dict(book.realized)  # 年份 → 已实现盈亏（本笔卖出成交时累加）
     fills: list[Fill] = []
     for order in orders.sells:
         pos = positions.get(int(order.code))
@@ -456,6 +458,8 @@ def settle(book: Book, orders: Orders, panel, x: int, rp=None, bp=None, col=None
         fills.append(fill)
         if fill.filled:
             cash += fill.amount - fill.fee
+            year = day // 10000
+            realized[year] = float(realized.get(year, 0.0)) + float(fill.pnl)
             del positions[int(order.code)]
         else:
             positions[int(order.code)] = replace(pos, sell_reason=order.reason)
@@ -468,7 +472,9 @@ def settle(book: Book, orders: Orders, panel, x: int, rp=None, bp=None, col=None
             cash -= fill.amount + fill.fee
             positions[int(order.code)] = pos
     # dict 保持插入顺序：原有持仓在前（卖出的已删除），新买入的追加在后
-    return replace(book, cash=cash, positions=tuple(positions.values()), pending=None, settled_through=day), fills
+    return replace(
+        book, cash=cash, positions=tuple(positions.values()), pending=None, settled_through=day, realized=realized
+    ), fills
 
 
 # ---------------------------------------------------------------------------
@@ -510,6 +516,7 @@ def book_to_dict(book: Book) -> dict:
         "pending": _orders_to_dict(book.pending),
         "settled_through": int(book.settled_through),
         "updated": int(book.updated),
+        "realized": {str(int(k)): round(float(v), 4) for k, v in sorted(book.realized.items())},
     }
 
 
@@ -531,6 +538,8 @@ def book_from_dict(raw: dict) -> Book:
             pending=_orders_from_dict(raw.get("pending")),
             settled_through=int(raw.get("settled_through", 0) or 0),
             updated=int(raw.get("updated", 0) or 0),
+            # 旧账本没有 realized 字段：按空字典处理（2026-12-29 起才开始按年累计）
+            realized={int(str(k)): float(v) for k, v in (raw.get("realized") or {}).items()},
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise RotationBookError(f"账本内容不合法：{exc}") from exc

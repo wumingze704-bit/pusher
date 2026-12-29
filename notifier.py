@@ -996,9 +996,34 @@ def _stock_label(code: int, names: dict) -> str:
     return f"{int(code):06d} {name}" if name else f"{int(code):06d}"
 
 
+def _rotation_position_text(order, equity) -> str:
+    """买入委托的仓位（约）= 股数 × 限价 ÷ 当前总资产；算不出时给“-”。"""
+    total = _as_float(equity)
+    if not total or total <= 0:
+        return "仓位约 -"
+    pct = float(order.shares) * float(order.limit) / total
+    return f"仓位约 {pct * 100:.1f}%"
+
+
+def _year_realized_text(rot) -> str:
+    """本年度已实现盈亏（元）：账本 ``realized`` 里当前年份的累计，带正负号。"""
+    realized = getattr(getattr(rot, "book", None), "realized", None) or {}
+    year = int(getattr(rot, "date", 0) or 0) // 10000
+    try:
+        value = float(realized.get(year, 0.0))
+    except (TypeError, ValueError):
+        value = 0.0
+    if value > 0:
+        return "+" + _money(value)
+    if value < 0:
+        return "-" + _money(abs(value))
+    return "0"
+
+
 def _rotation_order_lines(rot) -> list[str]:
     """明日卖出 / 明日买入清单。"""
     names, notes, inds = rot.names, rot.ex_notes, rot.industries
+    equity = float(getattr(rot, "equity", 0.0) or 0.0)
     lines = ["### 明日卖出（集合竞价限价卖出全部）", ""]
     for o in rot.orders.sells:
         tag = "（上次未成交，重挂）" if o.retry else ""
@@ -1011,7 +1036,10 @@ def _rotation_order_lines(rot) -> list[str]:
     for o in rot.orders.buys:
         ind = str(inds.get(int(o.code), "") or "").strip()
         tail = f" · {ind}" if ind else ""
-        lines.append(f"- **{_stock_label(o.code, names)}** · {o.shares:,} 股 · 限价 **{o.limit:.2f}** · 总分前 {max((1 - o.pct) * 100, 0.01):.1f}%{tail}")
+        lines.append(
+            f"- **{_stock_label(o.code, names)}** · {_rotation_position_text(o, equity)} · 限价 **{o.limit:.2f}** · "
+            f"总分前 {max((1 - o.pct) * 100, 0.01):.1f}%{tail}"
+        )
         if notes.get(int(o.code)):
             lines.append(f"  - ⚠ 次日除权：{notes[int(o.code)]}（限价请按除权后的昨收 × 1.02 重算）")
     if not rot.orders.buys:
@@ -1037,7 +1065,7 @@ def _rotation_fill_lines(rot) -> list[str]:
 
 
 def _rotation_holding_lines(rot, slots: int) -> list[str]:
-    """持仓与账户。"""
+    """持仓与本年度已实现盈亏。"""
     lines = ["", f"### 持仓（{len(rot.holdings)}/{slots}）", ""]
     for row in rot.holdings:
         label = _stock_label(row["code"], rot.names)
@@ -1052,15 +1080,13 @@ def _rotation_holding_lines(rot, slots: int) -> list[str]:
         lines.append(f"- {label} · " + " · ".join(bits))
     if not rot.holdings:
         lines.append("- 空仓")
-    cash = float(rot.book.cash)
-    lines += ["", "### 账户（按账本推算）", "",
-              f"- 现金 {_money(cash)} 元 · 持仓市值 {_money(rot.equity - cash)} 元 · 合计 {_money(rot.equity)} 元"]
+    lines += ["", f"- 本年度已实现盈亏：{_year_realized_text(rot)} 元"]
     lines += [f"- ⚠ {w}" for w in rot.warnings]
     return lines
 
 
 def _format_rotation_daily(rep, res) -> tuple[str, str]:
-    """短线轮动的每日报告：明日卖出 / 明日买入 / 今日结算 / 持仓 / 账户。"""
+    """短线轮动的每日报告：明日卖出 / 明日买入 / 今日结算 / 持仓 / 本年度已实现盈亏。"""
     rot = res.rotation
     date = int(getattr(res, "date", 0) or getattr(rep, "date", 0) or rot.date)
     next_text = f"（适用于 {_fmt_mmdd(rot.next_date)}）" if rot.next_date else ""
