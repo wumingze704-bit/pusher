@@ -49,13 +49,13 @@ def test_load_holdings_reads_csv_and_ignores_comments(tmp_path):
         "# 注释行\n\n"
         "code,shares,entry_price,entry_date,stop,take_profit,strategy\n"
         "600000,100,10.00,20240102,9.50,,\n"
-        "600001,200,20.00,20240102,18.00,26.00,fb_relay\n",
+        "600001,200,20.00,20240102,18.00,26.00,vcp\n",
         encoding="utf-8",
     )
     rows = dm.load_holdings(path)
     assert [row["code"] for row in rows] == [600000, 600001]
     assert rows[0]["strategy"] == "vcp" and rows[0]["take_profit"] == 0.0
-    assert rows[1]["shares"] == 200 and rows[1]["strategy"] == "fb_relay"
+    assert rows[1]["shares"] == 200 and rows[1]["strategy"] == "vcp"
 
 
 def test_load_holdings_missing_file_and_invalid_rows(tmp_path):
@@ -168,17 +168,6 @@ def test_tighten_uses_ma10_after_twenty_percent_gain():
     assert row["below_ma10"] is True
 
 
-def test_time_stop_due_date_comes_from_strategy_exit_spec():
-    """带时间止损的策略（fb_relay：持有 2 个交易日）给出到期日与剩余天数。"""
-    close = np.full(10, 10.0)
-    panel = make_panel(close, open=close, high=close * 1.005, low=close * 0.995, listed_days=300)
-    row = evaluate(panel, [holding(panel, 2, 10.00, 9.40, strategy="fb_relay")])[0]
-    assert row["status"] == "ok"
-    assert row["time_stop_due"] == int(panel.dates[4])  # 入场日 2 + 2
-    assert row["take_profit"] == pytest.approx(10.80)  # take_profit_pct = 0.08
-    assert "时间止损" in nt.format_holdings([row])
-
-
 def test_unknown_strategy_falls_back_to_vcp_with_note():
     """未知策略名按 VCP 的离场规格计算，并在提醒里附上说明。"""
     close = np.full(6, 10.0)
@@ -233,9 +222,9 @@ def test_ex_dividend_uses_actual_prices_via_g():
 
 
 def test_exit_spec_default_used_when_strategy_missing():
-    """``_holding_exit_spec``：已知策略用它的规格，未知策略退回 VCP 默认规格。"""
-    spec, warn = ve._holding_exit_spec("fb_relay", BP)
-    assert isinstance(spec, ExitSpec) and spec.time_stop_days == 2 and warn == ""
+    """``_holding_exit_spec``：已注册策略（vcp）用它的规格，未知策略退回 VCP 默认规格。"""
+    spec, warn = ve._holding_exit_spec("vcp", BP)
+    assert isinstance(spec, ExitSpec) and spec == ve.default_exit(BP) and warn == ""
     fallback, warn2 = ve._holding_exit_spec("missing", BP)
     assert fallback == ve.default_exit(BP) and "未知策略" in warn2
 

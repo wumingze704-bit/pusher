@@ -17,7 +17,6 @@ import config
 import strategies
 import vcp_engine as ve
 from strategies import base as B
-from tests import strategy_fixtures as F
 from tests.helpers import poison_panel, staggered_vcp_panel, truncate_panel
 
 SP = config.STRATEGY
@@ -31,20 +30,14 @@ STRATEGY_NAMES = list(strategies.STRATEGY_NAMES)
 
 def _positive(name: str):
     """各策略的正样本面板与检测日（VCP 用现成的 VCP 形态面板：形态结束日 = 倒数第 60 根）。"""
-    if name == "vcp":
-        panel, names = staggered_vcp_panel(n_vcp=1, n_dummy=3, tail=60)
-        return panel, names, int(panel.dates.size - 1 - 60)
-    builder, t_of = F.PANELS[name]
-    panel, names = builder("positive")
-    return panel, names, int(t_of(panel))
+    del name  # 2026-12-29 起注册表只剩 vcp
+    panel, names = staggered_vcp_panel(n_vcp=1, n_dummy=3, tail=60)
+    return panel, names, int(panel.dates.size - 1 - 60)
 
 
 def test_registry_has_all_strategies_and_protocol_fields():
-    """注册表包含 VCP + 6 个替代策略 + S8（2026-12-26 研究新增），且都满足 Strategy 协议（§2.2）。"""
-    assert set(STRATEGY_NAMES) == {
-        "vcp", "fb_relay", "zt_pullback", "momentum_pullback", "box_breakout", "panic_rebound", "breakout20",
-        "oversold_bounce", "industry_momentum", "low_turn_trend",
-    }
+    """注册表只剩 VCP（S2–S10 研究策略 2026-12-29 已移除），且满足 Strategy 协议（§2.2）。"""
+    assert set(STRATEGY_NAMES) == {"vcp"}
     for name in STRATEGY_NAMES:
         strat = strategies.get_strategy(name)
         assert isinstance(strat, B.Strategy)
@@ -61,12 +54,12 @@ def test_strategy_params_only_allow_key_params():
     """``config.STRATEGY_PARAMS`` 只能调整 ``key_params``；未知策略与未知参数都报错（§6.3）。"""
     original = config.STRATEGY_PARAMS
     try:
-        config.STRATEGY_PARAMS = {"fb_relay": {"TRIGGER_PCT": 0.03}}
-        strat = strategies.get_strategy("fb_relay")
-        assert strat.params.TRIGGER_PCT == pytest.approx(0.03)
-        config.STRATEGY_PARAMS = {"fb_relay": {"NOT_A_PARAM": 1}}
+        config.STRATEGY_PARAMS = {"vcp": {"D1_MAX": 0.30}}
+        strat = strategies.get_strategy("vcp")
+        assert strat.params.D1_MAX == pytest.approx(0.30)
+        config.STRATEGY_PARAMS = {"vcp": {"NOT_A_PARAM": 1}}
         with pytest.raises(ValueError):
-            strategies.get_strategy("fb_relay")
+            strategies.get_strategy("vcp")
         config.STRATEGY_PARAMS = {}
         with pytest.raises(KeyError):
             strategies.get_strategy("no_such_strategy")

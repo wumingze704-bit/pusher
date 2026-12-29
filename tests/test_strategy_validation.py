@@ -18,7 +18,6 @@ import main as app
 import strategies
 import vcp_engine as ve
 from strategies import validation as sv
-from tests import strategy_fixtures as F
 from tests.helpers import staggered_vcp_panel
 
 SP = config.STRATEGY
@@ -113,7 +112,7 @@ def test_ensure_split_never_overwritten(tmp_path):
 def test_save_status_writes_valid_json_when_metrics_contain_nan(tmp_path):
     """``STATUS.json`` 必须是合法 JSON：NaN / inf 写成 ``null``，不再出现裸 ``NaN``。"""
     status = {
-        "fb_relay": {
+        "vcp": {
             "status": "未通过",
             "validated_at": 20261226,
             "metrics": {"random_pct": float("nan"), "oos_expectancy": float("-inf"), "oos_n": 3},
@@ -123,9 +122,9 @@ def test_save_status_writes_valid_json_when_metrics_contain_nan(tmp_path):
     text = path.read_text(encoding="utf-8")
     assert "NaN" not in text and "Infinity" not in text
     payload = json.loads(text)  # 严格 JSON 解析
-    assert payload["fb_relay"]["metrics"]["random_pct"] is None
-    assert payload["fb_relay"]["metrics"]["oos_n"] == 3
-    assert sv.load_status(tmp_path)["fb_relay"]["status"] == "未通过"
+    assert payload["vcp"]["metrics"]["random_pct"] is None
+    assert payload["vcp"]["metrics"]["oos_n"] == 3
+    assert sv.load_status(tmp_path)["vcp"]["status"] == "未通过"
 
 
 # ---------------------------------------------------------------------------
@@ -135,46 +134,45 @@ def test_save_status_writes_valid_json_when_metrics_contain_nan(tmp_path):
 
 def test_validate_strategy_writes_reports_and_status(tmp_path):
     """``validate_strategy`` 写出验证报告、更新 ``STATUS.json``，状态与判定标准一致。"""
-    panel, _names = F.PANELS["breakout20"][0]("positive")
+    panel, _names = staggered_vcp_panel(n_vcp=1, n_dummy=3, tail=60)
     dates = np.asarray(panel.dates)
     result = sv.validate_strategy(
-        "breakout20", panel, int(dates[0]), int(dates[-1]) + 1, CAP, out_dir=tmp_path, today=20250101
+        "vcp", panel, int(dates[0]), int(dates[-1]) + 1, CAP, out_dir=tmp_path, today=20250101
     )
     assert result["status"] in (sv.STATUS_PASS, sv.STATUS_WATCH, sv.STATUS_FAIL)
     assert result["metrics"]["oos_n"] == result["oos_stats"]["n_trades"]
-    report = (tmp_path / "breakout20_validation.md").read_text(encoding="utf-8")
+    report = (tmp_path / "vcp_validation.md").read_text(encoding="utf-8")
     assert "策略验证" in report and "判定指标" in report
     assert (tmp_path / "SPLIT.json").exists()
     status = sv.load_status(tmp_path)
-    assert status["breakout20"]["status"] == result["status"]
-    assert status["breakout20"]["versions_tested"] == 1
-    assert status["breakout20"]["params"].keys() == set(strategies.allowed_params("breakout20"))
+    assert status["vcp"]["status"] == result["status"]
+    assert status["vcp"]["versions_tested"] == 1
+    assert status["vcp"]["params"].keys() == set(strategies.allowed_params("vcp"))
     # 再验证一次（参数没变）→ 版本数不变
     again = sv.validate_strategy(
-        "breakout20", panel, int(dates[0]), int(dates[-1]) + 1, CAP, out_dir=tmp_path, today=20250102
+        "vcp", panel, int(dates[0]), int(dates[-1]) + 1, CAP, out_dir=tmp_path, today=20250102
     )
     assert again["versions_tested"] == 1
 
 
 def test_validate_all_writes_compare_table(tmp_path):
     """``validate_all`` 给每个策略写报告与状态，并生成 ``COMPARE.md``。"""
-    panel, _names = F.PANELS["breakout20"][0]("positive")
+    panel, _names = staggered_vcp_panel(n_vcp=1, n_dummy=3, tail=60)
     dates = np.asarray(panel.dates)
     results = sv.validate_all(
-        panel, int(dates[0]), int(dates[-1]) + 1, CAP, names=["breakout20", "box_breakout"], out_dir=tmp_path,
-        today=20250101,
+        panel, int(dates[0]), int(dates[-1]) + 1, CAP, names=["vcp"], out_dir=tmp_path, today=20250101,
     )
-    assert set(results) == {"breakout20", "box_breakout"}
+    assert set(results) == {"vcp"}
     status = sv.load_status(tmp_path)
-    assert set(status) == {"breakout20", "box_breakout"}
+    assert set(status) == {"vcp"}
     compare = (tmp_path / "COMPARE.md").read_text(encoding="utf-8")
-    assert "breakout20" in compare and "box_breakout" in compare
+    assert "vcp" in compare
     assert "样本外期望 R" in compare
 
 
 def test_strategy_health_rows(tmp_path):
     """策略体检（§6.4）：每个已注册策略一行，含前向 / 近 60 日影子交易统计。"""
-    panel, _names = F.PANELS["breakout20"][0]("positive")
+    panel, _names = staggered_vcp_panel(n_vcp=4, n_dummy=4)
     rows = sv.strategy_health(panel, out_dir=tmp_path, lookback=40)
     assert [row["name"] for row in rows] == list(strategies.STRATEGY_NAMES)
     for row in rows:
@@ -235,14 +233,13 @@ def test_multi_strategy_backtest_shares_position_slots():
 
 
 def test_multi_strategy_registered_combination_passes_audit():
-    """已注册策略的组合（vcp + breakout20）回测通过审计，并给出分策略统计。"""
+    """已注册策略（vcp）回测通过审计；只有一个策略时不输出 ``by_strategy`` 分策略统计。"""
     panel, _ = staggered_vcp_panel(n_vcp=4, n_dummy=4)
     dates = np.asarray(panel.dates)
     res = ve.backtest(
-        panel, int(dates[0]), int(dates[-1]) + 1, SP, RP, BP, CAP, regime_on=False, strategies=["vcp", "breakout20"]
+        panel, int(dates[0]), int(dates[-1]) + 1, SP, RP, BP, CAP, regime_on=False, strategies=["vcp"]
     )
-    assert set(res.summary["by_strategy"]) == {"vcp", "breakout20"}
-    assert res.summary["by_strategy"]["breakout20"]["n_trades"] == 0
+    assert "by_strategy" not in res.summary
     assert ve.audit_trades(res, panel, SP, RP, BP)["ok"] is True
 
 
@@ -253,18 +250,15 @@ def test_multi_strategy_registered_combination_passes_audit():
 
 def test_scan_returns_one_section_per_enabled_strategy():
     """``scan`` 逐个运行已启用的策略，每个策略一节（含验证状态与闸门系数）。"""
-    panel, names = F.PANELS["box_breakout"][0]("positive")
-    t = int(F.PANELS["box_breakout"][1](panel))
+    panel, names = staggered_vcp_panel(n_vcp=1, n_dummy=3, tail=60)
+    t = int(panel.dates.size - 1 - 60)
     res = ve.scan(
-        panel, t, SP, RP, CAP, names, strategies=["vcp", "box_breakout", "breakout20"],
-        statuses={"box_breakout": "观察"},
+        panel, t, SP, RP, CAP, names, strategies=["vcp"], statuses={"vcp": "观察"},
     )
-    assert [sec.name for sec in res.sections] == ["vcp", "box_breakout", "breakout20"]
-    box = next(sec for sec in res.sections if sec.name == "box_breakout")
-    assert box.status == "观察" and box.entry_type == "break_above"
-    assert any(c.code == 600000 for c in box.candidates)
-    assert box.regime is not None and 0.0 <= box.regime.mult <= 1.0
-    assert res.sections[0].name == "vcp" and res.sections[0].entry_type == "break_above"
+    assert [sec.name for sec in res.sections] == ["vcp"]
+    sec = res.sections[0]
+    assert sec.status == "观察" and sec.entry_type == "break_above"
+    assert sec.regime is not None and 0.0 <= sec.regime.mult <= 1.0
 
 
 def test_cli_parser_has_strategy_commands():
@@ -274,9 +268,9 @@ def test_cli_parser_has_strategy_commands():
     validate_args = parser.parse_args(["strategy-validate", "all"])
     assert validate_args.command == "strategy-validate" and validate_args.name == "all"
     bt_args = parser.parse_args(
-        ["backtest", "--start", "20240101", "--end", "20250101", "--strategy", "vcp,box_breakout"]
+        ["backtest", "--start", "20240101", "--end", "20250101", "--strategy", "vcp"]
     )
-    assert app.parse_strategy_arg(bt_args.strategy) == ["vcp", "box_breakout"]
+    assert app.parse_strategy_arg(bt_args.strategy) == ["vcp"]
     assert app.parse_strategy_arg("all") == list(strategies.STRATEGY_NAMES)
     assert app.parse_strategy_arg(None) == list(config.ACTIVE_STRATEGIES)
     with pytest.raises(ValueError):

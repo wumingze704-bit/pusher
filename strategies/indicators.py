@@ -350,51 +350,6 @@ class Shared:
         raw = getattr(self.panel, "industry", None)
         return None if raw is None else np.asarray(raw, dtype=np.int16)
 
-    def industry_momentum_pct(self, window: int = 20, min_members: int = 5) -> np.ndarray | None:
-        """行业等权 ``window`` 日涨幅在当日各行业中的百分位（T×N float32，0–100）；没有行业数据返回 None。
-
-        每个交易日：对 ``eligible`` 且涨幅有效的股票按行业求等权均值（成分数 < ``min_members`` 的行业不计），
-        在该日所有有效行业里排名（并列取平均名次），再把结果广播回个股（行业未知 → NaN）。
-        注意：行业分类是**当前快照**（BaoStock 只给当前分类），回测用它含幸存者偏差。
-        """
-        if self.industry is None:
-            return None
-
-        def build() -> np.ndarray:
-            ind = np.asarray(self.industry, dtype=np.int64)
-            close = self.close
-            T, N = close.shape
-            out = np.full((T, N), np.nan, dtype=np.float32)
-            n_ind = int(ind.max()) + 1 if N else 0
-            if n_ind <= 0:
-                return out
-            ret = np.full((T, N), np.nan, dtype=np.float32)
-            w = int(window)
-            if T > w:
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    np.divide(close[w:], close[:-w], out=ret[w:])
-                ret[w:] -= 1.0
-            eligible = self.eligible
-            known = ind >= 0
-            for t in range(w, T):
-                idx = np.flatnonzero(eligible[t] & known & np.isfinite(ret[t]))
-                if idx.size == 0:
-                    continue
-                groups = ind[idx]
-                sums = np.bincount(groups, weights=ret[t, idx].astype(np.float64), minlength=n_ind)
-                cnts = np.bincount(groups, minlength=n_ind)
-                valid = cnts >= int(min_members)
-                if not bool(valid.any()):
-                    continue
-                pct = np.full(n_ind, np.nan, dtype=np.float32)
-                pct[valid] = _rank_pct_1d(sums[valid] / cnts[valid]).astype(np.float32)
-                out[t] = np.where(known, pct[np.clip(ind, 0, n_ind - 1)], np.nan)
-            return out
-
-        return self._const(f"ind_mom_pct{int(window)}_{int(min_members)}", build)
-
-
-
     # ---- 弹性与动量 -------------------------------------------------------
 
     @property

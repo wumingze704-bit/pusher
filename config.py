@@ -59,15 +59,11 @@ BS_READY_DEADLINE: str = "21:00"  # 北京时间，超过该时刻仍未就绪�
 RECONCILE_GROUPS: int = 1  # 对账分组数（1 = 一次全量；5 = 每个交易日 1 组）
 BS_PUSH_MINUTES: float = 40.0  # 估算耗时超过该分钟数时，拉取开始前推送预计完成时间
 
-# 策略切换（STRATEGIES §2.5）：改这一行即可切换；可以同时启用多个，排在前面的优先
+# 策略切换（STRATEGIES §2.5）：改这一行即可切换；可以同时启用多个，排在前面的优先。
+# 2026-12-29：S2–S10 研究策略已移除，注册表只剩 VCP（实盘主策略是短线轮动，见 ROTATION_ENABLED）
 ACTIVE_STRATEGIES: tuple[str, ...] = ("vcp",)
-STRATEGY_PARAMS: dict[str, dict] = {
-    # §6.3 调参（2026-12-26）：panic_rebound 版本 2 → DROP_MAX −0.15→−0.10（样本内 −0.21 → +0.010，
-    # ±20% 邻档 −0.08 / −0.12 也为正）→ 版本 3 → TIME_STOP 5→6（样本内 +0.010 → +0.121，
-    # 邻档 5 / 7 为正）。每次只改一个 key_param，只看样本内；详见 docs/STRATEGY-BACKTEST.md §1.3
-    "panic_rebound": {"DROP_MAX": -0.10, "TIME_STOP": 6},
-}  # 按策略名覆盖参数，只允许 §6.3 规定的调整（key_params）
-SHADOW_ALL_STRATEGIES: bool = True  # 每天为全部已注册策略计算影子交易，用于每周的策略体检
+STRATEGY_PARAMS: dict[str, dict] = {}  # 按策略名覆盖参数，只允许 §6.3 规定的调整（key_params）
+SHADOW_ALL_STRATEGIES: bool = False  # 每天为全部已注册策略计算影子交易，用于每周的策略体检（只剩 VCP 时无影子）
 # 短线轮动（rotation.py）：开启后每日推送改为「明日卖出 / 明日买入」清单，参数见 RotationParams
 ROTATION_ENABLED: bool = True
 
@@ -254,7 +250,11 @@ class RotationParams:
     MAX_BUYS_PER_DAY: int = 2  # 每天最多新买几只
     INDUSTRY_CAP: int = 2  # 同一行业最多持有几只（未知行业不限）
     BUY_LIMIT_MULT: float = 1.02  # 买入限价 = floor_tick(昨收 × 1.02)，且不超过涨停价
-    SELL_LIMIT_MULT: float = 0.97  # 卖出限价 = floor_tick(昨收 × 0.97)；开盘价低于它当天不成交，次日重挂
+    # 卖出限价 = floor_tick(昨收 × 0.95)；开盘价低于它当天不成交，次日重挂。
+    # 2026-12-29：0.97 → 0.95（2010–2026 长历史：年化 13.6%→16.4%、最大回撤 −73.6%→−66.7%、
+    # 卖单未成交 1296→947 次；0.90–0.95 为平台区。研究脚本：reports/_rotation_sweep.py /
+    # _rotation_candidate.py；长历史数据：tools/build_long_history.py）
+    SELL_LIMIT_MULT: float = 0.95
     COOLDOWN_DAYS: int = 3  # 卖出决策后 N 个交易日内不再买回同一只
     MIN_LISTED_BARS: int = 250  # 股票池：上市满 N 个交易日
     MIN_AVG_AMOUNT: float = 5e7  # 股票池：20 日平均成交额下限（元，只算有交易的日子）

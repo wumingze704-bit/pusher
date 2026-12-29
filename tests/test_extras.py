@@ -110,9 +110,10 @@ def test_panel_prefix_keeps_turn_and_industry_for_audit():
 
 
 def test_needs_extras_flags_only_strategies_with_extras():
-    """``main._needs_extras``：只有声明了 ``extras`` 的策略才需要加载扩展数据。"""
+    """``main._needs_extras``：只有声明了 ``extras`` 的策略才需要加载扩展数据。
+
+    2026-12-29：声明 extras 的 S9/S10 已移除，注册表只剩 vcp（不需要 extras）。
+    """
     assert main._needs_extras(["vcp"]) is False
-    assert main._needs_extras(["low_turn_trend"]) is True
-    assert main._needs_extras(["industry_momentum"]) is True
     assert main._needs_extras(["vcp", "no_such_strategy"]) is False
     assert main._needs_extras([]) is False
